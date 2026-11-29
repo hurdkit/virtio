@@ -108,9 +108,11 @@ struct vblk_machdev_port
   char name[VBLK_PORT_NAME_MAX];
 };
 
-/* The one device, brought up by virtio-blk.c's main before this file
-   runs anything.  */
-static struct vblk_dev *machdev_dev;
+/* The devices, brought up by virtio-blk.c's main path before this file
+   runs anything: index 0 is the first PCI disk (grub's root disk wd0),
+   the rest are additional disks in PCI order.  */
+static struct vblk_dev **machdev_devs;
+static int machdev_ndevs;
 
 /* --name restriction on device_open names; NULL accepts the built-in
    name set.  */
@@ -118,20 +120,41 @@ static const char *serving_name;
 
 static struct machdev_device_emulation_ops vblk_emul_ops;
 
-/* The device_open names this server accepts: the grub root device
-   name ("wd0"), the virtio convention ("vd0"), and the empty name
-   storeio passes for an unnamed device (the translator this replaces
-   accepted any name, and libstore's `@node:' form ends up empty).
-   Anything else answers D_NO_SUCH_DEVICE, after which libmachdev's
+/* device_open name -> device index: "wd0"/"vd0" style with a decimal
+   tail, bounded by the device count; the empty name (libstore's unnamed
+   form) is disk 0.  Returns -1 for anything else, which the emulation
+   layer answers D_NO_SUCH_DEVICE with, after which libmachdev's
    ds_device_open falls back to the kernel device master (devnode
    behavior).  */
+static int
+vblk_name_index (const char *name)
+{
+  unsigned long n;
+  char *end;
+
+  if (name[0] == '\0')
+    return machdev_ndevs > 0 ? 0 : -1;
+  if ((name[0] != 'w' || name[1] != 'd')
+      && (name[0] != 'v' || name[1] != 'd'))
+    return -1;
+  if (name[2] < '0' || name[2] > '9')
+    return -1;
+  n = strtoul (name + 2, &end, 10);
+  if (*end != '\0' || n >= (unsigned long) machdev_ndevs)
+    return -1;
+  return (int) n;
+}
+
+/* The device_open names this server accepts: the disks it probed
+   ("wd0".., "vd0"..), and the empty name storeio passes for an unnamed
+   device (the translator this replaces accepted any name, and
+   libstore's `@node:' form ends up empty).  */
 static boolean_t
 vblk_emul_name_ok (const char *name)
 {
   if (serving_name)
     return strcmp (name, serving_name) == 0;
-  return name[0] == '\0' || strcmp (name, "wd0") == 0
-         || strcmp (name, "vd0") == 0;
+  return vblk_name_index (name) >= 0;
 }
 
 /* Failure here leaves the port half-built; tear it down the way
@@ -172,7 +195,7 @@ vblk_emul_open (mach_port_t reply_port, mach_msg_type_name_t reply_type,
       return D_NO_MEMORY;
     }
 
-  err = vblk_hurd_init (&p->hurd, machdev_dev);
+  err = vblk_hurd_init (&p->hurd, machdev_devs[vblk_name_index (name)]);
   if (err)
     {
       vblk_log ("virtio-blk: open \"%s\": init failed: %d\n", name, err);
@@ -375,8 +398,10 @@ vblk_emul_map (void *d, vm_prot_t prot, vm_offset_t offset,
 static void
 vblk_emul_sync (void)
 {
-  if (machdev_dev)
-    vblk_dev_flush (machdev_dev);
+  int i;
+
+  for (i = 0; i < machdev_ndevs; i++)
+    vblk_dev_flush (machdev_devs[i]);
 }
 
 /* Field order follows struct machdev_device_emulation_ops.  */
@@ -447,21 +472,24 @@ vblk_device_server (void *arg)
   return NULL;
 }
 
-/* Serve DEV through libmachdev; never returns.  NEXT_TASK non-NULL is
-   bootstrap mode (the task is resumed inside machdev_trivfs_init);
-   MACH_PORT_NULL is plain translator mode (--serve).  NAME restricts
-   the accepted device_open names (NULL: built-in set); DEVICE is the
-   --device override for the bring-up this function performs.  */
+/* Serve DEVS (NDEVS disks, PCI order) through libmachdev; never
+   returns.  NEXT_TASK non-NULL is bootstrap mode (the task is resumed
+   inside machdev_trivfs_init); MACH_PORT_NULL is plain translator mode
+   (--serve).  NAME restricts the accepted device_open names (NULL: the
+   built-in set); DEVICE is the --device override for the bring-up this
+   function performs.  */
 void
-vblk_machdev_run (struct vblk_dev *dev, mach_port_t next_task,
+vblk_machdev_run (struct vblk_dev **devs, int ndevs, mach_port_t next_task,
                   const char *name, const char *device,
                   int argc, char **argv)
 {
   mach_port_t bootstrap = MACH_PORT_NULL;
   error_t err;
   pthread_t t;
+  int i;
 
-  machdev_dev = dev;
+  machdev_devs = devs;
+  machdev_ndevs = ndevs;
   serving_name = name;
 
   /* Register before machdev_trivfs_init: it resumes the next task,
@@ -487,17 +515,18 @@ vblk_machdev_run (struct vblk_dev *dev, mach_port_t next_task,
       vblk_log ("virtio-blk: trivfs_init done, task wired\n");
     }
 
-  /* Bring the device up here, not in virtio-blk.c's main: only now
+  /* Bring the devices up here, not in virtio-blk.c's main: only now
      are the privileged ports the driver needs resolved (see the
      bootstrap contract at the top of this file).  In bootstrap mode
      stdio is on the console from here on, so error() output for a
      failed bring-up is visible.  */
-  err = vblk_start_device (device);
+  err = vblk_start_devices (devs, ndevs, device);
   if (err)
     error (4, err, "virtio-blk device not usable");
   if (next_task != MACH_PORT_NULL)
-    vblk_log ("virtio-blk: device up, %llu bytes\n",
-              (unsigned long long) dev->size_bytes);
+    for (i = 0; i < machdev_ndevs; i++)
+      vblk_log ("virtio-blk: wd%d: device up, %llu bytes\n", i,
+                (unsigned long long) devs[i]->size_bytes);
 
   machdev_device_init ();
   err = pthread_create (&t, NULL, vblk_device_server, NULL);

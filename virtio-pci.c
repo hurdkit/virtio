@@ -76,7 +76,8 @@ virtio_pci_enable (struct virtio_pci_dev *v)
 }
 
 error_t
-virtio_pci_probe (struct virtio_pci_dev *v, const char *override)
+virtio_pci_probe_ex (struct virtio_pci_dev *v, const char *override,
+                     const char *const *exclude, int nexclude)
 {
   struct pci_slot_match match =
     { PCI_MATCH_ANY, PCI_MATCH_ANY, PCI_MATCH_ANY, PCI_MATCH_ANY, 0 };
@@ -124,6 +125,21 @@ virtio_pci_probe (struct virtio_pci_dev *v, const char *override)
           if (strcmp (name, override) != 0)
             continue;
         }
+      if (exclude)
+        {
+          char name[64];
+          int i, taken = 0;
+          snprintf (name, sizeof name, "%04x:%02x:%02x.%x",
+                    dev->domain, dev->bus, dev->dev, dev->func);
+          for (i = 0; i < nexclude; i++)
+            if (strcmp (name, exclude[i]) == 0)
+              {
+                taken = 1;
+                break;
+              }
+          if (taken)
+            continue;
+        }
       err = 0;
       break;
     }
@@ -131,9 +147,12 @@ virtio_pci_probe (struct virtio_pci_dev *v, const char *override)
 
   if (dev == NULL || err != 0)
     {
-      fprintf (stderr,
-               "%s: no %s device found (%d PCI devices scanned, %d virtio)\n",
-               v->name, v->name, scanned, virtio);
+      /* With an exclude list the caller enumerates disks and expects
+         ENODEV as the normal "no more disks" end.  */
+      if (nexclude == 0)
+        fprintf (stderr,
+                 "%s: no %s device found (%d PCI devices scanned, %d virtio)\n",
+                 v->name, v->name, scanned, virtio);
       return ENODEV;
     }
 
@@ -163,6 +182,12 @@ virtio_pci_probe (struct virtio_pci_dev *v, const char *override)
            dev->dev, dev->func, (unsigned long long) v->io_base,
            (unsigned long long) v->io_size);
   return 0;
+}
+
+error_t
+virtio_pci_probe (struct virtio_pci_dev *v, const char *override)
+{
+  return virtio_pci_probe_ex (v, override, NULL, 0);
 }
 
 /* Reset, ACKNOWLEDGE, DRIVER.  */

@@ -220,6 +220,43 @@ vblk_start_device (const char *override)
   return vblk_dev_init (&vblk, override);
 }
 
+/* Bring up every virtio-blk PCI device into DEVS, in PCI order, claiming
+   each with a probe that excludes the addresses taken in earlier rounds.
+   Fewer devices than slots is the normal case; at least one is required
+   (the first probe failure is fatal).  The names wd0/vd0.. follow the
+   array order, so the grub root disk must be the first.  */
+error_t
+vblk_start_devices (struct vblk_dev **devs, int ndevs, const char *override)
+{
+  static char slots[VBLK_MAX_DISKS][16];
+  const char *taken[VBLK_MAX_DISKS];
+  int ntaken = 0, ndev = 0;
+  error_t err = 0;
+  int i;
+
+  for (i = 0; i < ndevs; i++)
+    {
+      struct pci_device *pci;
+
+      err = vblk_dev_attach (devs[i], override, taken, ntaken);
+      if (err == ENODEV && ndev > 0)
+        break;                  /* no more disks: serve the ones found */
+      if (err)
+        return err;
+
+      pci = devs[i]->pci.dev;
+      snprintf (slots[i], sizeof slots[i], "%04x:%02x:%02x.%x",
+                pci->domain, pci->bus, pci->dev, pci->func);
+      taken[ntaken++] = slots[i];
+
+      err = vblk_dev_start (devs[i]);
+      if (err)
+        return err;
+      ndev++;
+    }
+  return 0;
+}
+
 void
 vblk_stop_device (void)
 {
@@ -604,8 +641,8 @@ main (int argc, char **argv)
     error (1, 0, "--next-task (bootstrap) is exclusive of --selftest, "
                  "--status, --read-range and --serve");
 
-  /* Bootstrap mode: serve the disk through libmachdev and resume the
-     next task in the chain.  The device is deliberately NOT brought up
+/* Bootstrap mode: serve the disks through libmachdev and resume the
+     next task in the chain.  The devices are deliberately NOT brought up
      here: libpciaccess needs a device master whose open of "pci"
      reaches the pci-arbiter, and the --device-master-port grub hands
      us is the kernel's, which serves no "pci" device.  The bring-up
@@ -615,6 +652,11 @@ main (int argc, char **argv)
      so milestones before that point go through mach_print.  */
   if (opt_next_task)
     {
+      static struct vblk_dev extra[VBLK_MAX_DISKS - 1];
+      struct vblk_dev *disks[VBLK_MAX_DISKS];
+      int ndisks = 1 + (int) (sizeof extra / sizeof extra[0]);
+      int i;
+
       if (!vblk_machdev_run)
         {
           mach_print ("virtio-blk: bootstrap requires the static build "
@@ -628,7 +670,11 @@ main (int argc, char **argv)
       _hurd_device_master = opt_dev_master;
       next_task = opt_next_task;
 
-      vblk_machdev_run (&vblk, next_task, opt_name, opt_device,
+      disks[0] = &vblk;
+      for (i = 1; i < ndisks; i++)
+        disks[i] = &extra[i - 1];
+
+      vblk_machdev_run (disks, ndisks, next_task, opt_name, opt_device,
                         argc, argv);
       /* Never returns.  */
     }
@@ -673,8 +719,18 @@ main (int argc, char **argv)
            after machdev_trivfs_init (bootstrap mode needs the
            fsys_getpriv ports first; --serve just follows the same
            order).  */
-        vblk_machdev_run (&vblk, MACH_PORT_NULL, opt_name, opt_device,
-                          argc, argv);
+        {
+          static struct vblk_dev extra[VBLK_MAX_DISKS - 1];
+          struct vblk_dev *disks[VBLK_MAX_DISKS];
+          int ndisks = 1 + (int) (sizeof extra / sizeof extra[0]);
+          int i;
+
+          disks[0] = &vblk;
+          for (i = 1; i < ndisks; i++)
+            disks[i] = &extra[i - 1];
+          vblk_machdev_run (disks, ndisks, MACH_PORT_NULL, opt_name,
+                            opt_device, argc, argv);
+        }
       else
         {
           /* Become the Mach device translator.  Bring-up failure is

@@ -73,6 +73,13 @@ uint32_t virtio_pci_inl (struct virtio_pci_dev *, int off);
 /* Find the device, verify the legacy I/O BAR, enable I/O and bus mastering.  */
 error_t virtio_pci_probe (struct virtio_pci_dev *, const char *override);
 
+/* Same probe, but skipping every PCI address in EXCLUDE ("0000:00:05.0"
+   strings, NEXCLUDE entries): the multi-disk drivers call it once per
+   disk, excluding the addresses they already own, so a later call takes
+   the next matching device instead of re-claiming the first.  */
+error_t virtio_pci_probe_ex (struct virtio_pci_dev *, const char *override,
+                             const char *const *exclude, int nexclude);
+
 /* Handshake primitives; each device composes its own policy.  */
 void virtio_pci_reset (struct virtio_pci_dev *);
 void virtio_pci_set_driver (struct virtio_pci_dev *);

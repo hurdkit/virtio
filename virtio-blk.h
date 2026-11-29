@@ -161,8 +161,15 @@ struct vblk_hurd {
 
 extern int vblk_verbose;
 
+/* Bootstrap/serve device slots.  The server probes up to this many
+   virtio-blk PCI devices and names them wd0..wd3 (vd0..vd3 alike), in
+   PCI order, so a second disk attached to the VM becomes wd1.  */
+#define VBLK_MAX_DISKS 4
+
 /* virtio-blk.c */
 error_t vblk_start_device (const char *override);
+error_t vblk_start_devices (struct vblk_dev **devs, int ndevs,
+                            const char *override);
 void vblk_stop_device (void);
 error_t vblk_selftest (int write_test);
 error_t vblk_status (const char *override);
@@ -188,13 +195,19 @@ void vblk_serve (struct vblk_dev *dev, const char *name)
    MACH_PORT_NULL is plain translator mode.  NAME restricts the
    accepted device_open names (NULL: the built-in set).  Never
    returns.  */
-void vblk_machdev_run (struct vblk_dev *dev, mach_port_t next_task,
-                       const char *name, const char *device,
-                       int argc, char **argv)
+void vblk_machdev_run (struct vblk_dev **devs, int ndevs,
+                       mach_port_t next_task, const char *name,
+                       const char *device, int argc, char **argv)
   __attribute__ ((weak));
 
 /* virtio-blk-dev.c */
 error_t vblk_dev_init (struct vblk_dev *, const char *override);
+/* Two-phase bring-up for the multi-disk driver: attach claims the PCI
+   device (EXCLUDE holds the addresses of the disks already claimed in
+   this round), start performs the handshake after the probe.  */
+error_t vblk_dev_attach (struct vblk_dev *, const char *override,
+                         const char *const *exclude, int nexclude);
+error_t vblk_dev_start (struct vblk_dev *);
 void vblk_dev_quiesce (struct vblk_dev *);
 void vblk_dev_reread_config (struct vblk_dev *);
 error_t vblk_dev_read (struct vblk_dev *, uint64_t sector, void *data,

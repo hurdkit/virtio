@@ -17,18 +17,11 @@
 #include "virtio-blk.h"
 
 static error_t
-vblk_dev_bring_up (struct vblk_dev *d, const char *override)
+vblk_dev_start_up (struct vblk_dev *d)
 {
   struct virtio_queue *queues[1];
   uint32_t lo, hi;
   error_t err;
-
-  d->pci.name = "virtio-blk";
-  d->pci.device_id = VBLK_DEVICE_ID;
-
-  err = virtio_pci_probe (&d->pci, override);
-  if (err)
-    return err;
 
   virtio_pci_reset (&d->pci);
   virtio_pci_set_driver (&d->pci);
@@ -110,9 +103,18 @@ vblk_dev_bring_up (struct vblk_dev *d, const char *override)
 }
 
 error_t
-vblk_dev_init (struct vblk_dev *d, const char *override)
+vblk_dev_attach (struct vblk_dev *d, const char *override,
+                 const char *const *exclude, int nexclude)
 {
-  error_t err = vblk_dev_bring_up (d, override);
+  d->pci.name = "virtio-blk";
+  d->pci.device_id = VBLK_DEVICE_ID;
+  return virtio_pci_probe_ex (&d->pci, override, exclude, nexclude);
+}
+
+error_t
+vblk_dev_start (struct vblk_dev *d)
+{
+  error_t err = vblk_dev_start_up (d);
 
   if (err)
     /* Never leave the device configured: a bring-up failure after
@@ -122,6 +124,16 @@ vblk_dev_init (struct vblk_dev *d, const char *override)
        the legacy quiescence mechanism; it disarms the queue first.  */
     virtio_pci_reset (&d->pci);
   return err;
+}
+
+error_t
+vblk_dev_init (struct vblk_dev *d, const char *override)
+{
+  error_t err = vblk_dev_attach (d, override, NULL, 0);
+
+  if (err)
+    return err;
+  return vblk_dev_start (d);
 }
 
 /* Config-change interrupts re-read the fields the device may change;
