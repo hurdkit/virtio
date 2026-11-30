@@ -18,6 +18,7 @@
 #include <mach/port.h>
 #include <mach/vm_param.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -33,14 +34,18 @@ const char *argp_program_version = "virtio-9p 0.1";
 static const char *opt_device;
 static const char *opt_mount_tag = V9P_DEFAULT_MOUNT_TAG;
 static int opt_selftest;
+static int opt_force;
 int v9p_verbose;
 
 static const struct argp_option options[] =
 {
-  {"device", 'd', "DOM:BUS:DEV.FN", 0,
-   "Use the virtio-9p device at this PCI slot instead of the first match"},
+  {"device", 'd', "0000:00:05.0", 0,
+   "Use the virtio-9p device at this PCI slot instead of the one with "
+   "the requested mount tag"},
   {"mount-tag", 't', "NAME", 0,
-   "Require the device's mount tag to be NAME (default hostshare)"},
+   "Serve the virtio-9p device with mount tag NAME (default hostshare)"},
+  {"force", 'f', 0, 0,
+   "Take the device over even if another driver still owns it"},
   {"selftest", 's', 0, 0,
    "Run the Phase 1 device selftest and exit"},
   {"verbose", 'v', 0, 0,
@@ -58,6 +63,9 @@ parse_opt (int key, char *arg, struct argp_state *state)
       break;
     case 't':
       opt_mount_tag = arg;
+      break;
+    case 'f':
+      opt_force = 1;
       break;
     case 'v':
       v9p_verbose = 1;
@@ -347,10 +355,170 @@ char v9p_tag[V9P_MAX_TAG_LEN + 1];
 uint16_t v9p_tag_len;
 uint64_t v9p_vring_phys;
 
+/* The mount tag of the device behind V, read from its config space (a
+   16-bit length followed by that many bytes).  The tag is static device
+   state: QEMU fills the 9p config region when the device is created and
+   never changes it, so it can be read before the device is initialized.
+   That is what lets the translator pick the device carrying the
+   requested share without resetting the other virtio-9p devices of the
+   guest.  */
+static error_t
+v9p_read_tag (struct virtio_pci_dev *v, char *tag, size_t cap,
+              uint16_t *len_out)
+{
+  uint16_t len;
+  unsigned int i;
+
+  len = virtio_pci_inw (v, VIRTIO_PCI_CONFIG);
+  if (len == 0 || len > V9P_MAX_TAG_LEN || cap < (size_t) len + 1)
+    return EIO;
+  for (i = 0; i < len; i++)
+    tag[i] = virtio_pci_inb (v, VIRTIO_PCI_CONFIG + 2 + i);
+  tag[len] = '\0';
+  if (len_out)
+    *len_out = len;
+  return 0;
+}
+
+/* Whether this process owns the device it claimed.  The device status
+   register is the ownership marker: it is zero until a driver resets
+   the device and sets ACKNOWLEDGE, and it stays set while that driver
+   lives.  A driver that dies without giving the device back (SIGKILL,
+   a crash) leaves it set, which is why the release path below exists
+   and why --force can take such a device over.  */
+static volatile sig_atomic_t v9p_claimed;
+
+/* Give the device back: the status register goes back to zero, so the
+   next driver may claim it.  */
+static void
+v9p_release_device (void)
+{
+  if (!v9p_claimed)
+    return;
+  virtio_pci_quiesce (&v9p_pci);
+  v9p_claimed = 0;
+}
+
+/* A translator that is killed must not leave the device claimed: the
+   next translator would find it in use and refuse to start.  The
+   handler does the one thing that gives the device back -- a store to
+   the status register -- and leaves.  */
+static void
+v9p_signal_handler (int sig)
+{
+  if (v9p_claimed)
+    virtio_pci_quiesce (&v9p_pci);
+  _exit (128 + sig);
+}
+
+static void
+v9p_install_signal_handlers (void)
+{
+  signal (SIGTERM, v9p_signal_handler);
+  signal (SIGINT, v9p_signal_handler);
+  signal (SIGHUP, v9p_signal_handler);
+  signal (SIGQUIT, v9p_signal_handler);
+}
+
+/* The PCI address of a device, for the messages below.  */
+static void
+v9p_slot_name (struct virtio_pci_dev *v, char *name, size_t cap)
+{
+  snprintf (name, cap, "%04x:%02x:%02x.%x",
+            v->dev->domain, v->dev->bus, v->dev->dev, v->dev->func);
+}
+
+/* The probe callback: select the device whose mount tag is the one the
+   caller asked for.  A guest can hold several virtio-9p devices, one
+   per shared directory, and the tag is the only thing that tells them
+   apart: claiming the first one instead would leave the other devices
+   unused and put two drivers on one device.  */
+static int
+v9p_match_tag (struct virtio_pci_dev *v, void *arg)
+{
+  char tag[V9P_MAX_TAG_LEN + 1];
+  char slot[64];
+
+  (void) arg;
+
+  if (v9p_read_tag (v, tag, sizeof tag, NULL) != 0)
+    return 0;
+
+  v9p_slot_name (v, slot, sizeof slot);
+  fprintf (stderr, "virtio-9p: %s carries mount tag \"%s\"\n", slot, tag);
+  return strcmp (tag, opt_mount_tag) == 0;
+}
+
+/* Check that the device can be claimed: it must carry the requested
+   mount tag, and no other driver may own it.  The status register is
+   zero until a driver sets ACKNOWLEDGE, so a non-zero status means
+   somebody is already driving the device (or died while driving it).
+   Two drivers on one device reset each other's ring and steal each
+   other's completions, which is what made a second translator crash
+   the first one.  */
+static error_t
+v9p_check_claimable (void)
+{
+  char tag[V9P_MAX_TAG_LEN + 1];
+  char slot[64];
+  uint8_t status;
+
+  v9p_slot_name (&v9p_pci, slot, sizeof slot);
+
+  if (v9p_read_tag (&v9p_pci, tag, sizeof tag, NULL) != 0)
+    {
+      fprintf (stderr, "virtio-9p: cannot read the mount tag of %s\n", slot);
+      return EIO;
+    }
+  if (strcmp (tag, opt_mount_tag) != 0)
+    {
+      fprintf (stderr, "virtio-9p: %s carries mount tag \"%s\", not the "
+               "requested \"%s\"\n", slot, tag, opt_mount_tag);
+      return ENODEV;
+    }
+
+  status = virtio_pci_read_status (&v9p_pci);
+  if (status != 0)
+    {
+      if (!opt_force)
+        {
+          fprintf (stderr, "virtio-9p: %s is already in use (device status "
+                   "0x%x); only one driver may own a virtio device\n"
+                   "  (a driver that died leaves the device in this state; "
+                   "take it over with --force)\n", slot, status);
+          return EBUSY;
+        }
+      fprintf (stderr, "virtio-9p: taking %s over from the driver that "
+               "owns it (device status 0x%x)\n", slot, status);
+    }
+  return 0;
+}
+
 error_t
 v9p_pci_probe (const char *override)
 {
-  return virtio_pci_probe (&v9p_pci, override);
+  error_t err;
+
+  if (override)
+    {
+      /* An explicit PCI slot: the device there must still carry the
+         requested mount tag, or the translator would serve another
+         share under the client's name.  */
+      err = virtio_pci_probe (&v9p_pci, override);
+      if (err)
+        return err;
+      return v9p_check_claimable ();
+    }
+
+  /* No slot given: the mount tag picks the device.  */
+  err = virtio_pci_probe_match (&v9p_pci, NULL, v9p_match_tag, NULL);
+  if (err)
+    {
+      fprintf (stderr, "virtio-9p: no device with mount tag \"%s\"\n",
+               opt_mount_tag);
+      return err;
+    }
+  return v9p_check_claimable ();
 }
 
 /* Reset, ACKNOWLEDGE, DRIVER, require and acknowledge the mount-tag
@@ -362,12 +530,16 @@ v9p_pci_init (void)
   uint32_t features;
 
   virtio_pci_reset (&v9p_pci);
+  /* The device is ours from here: every path out of the bring-up and
+     every signal gives it back, so the next driver may claim it.  */
+  v9p_claimed = 1;
   virtio_pci_set_driver (&v9p_pci);
 
   features = virtio_pci_read_host_features (&v9p_pci);
   if (!(features & (1u << V9P_F_MOUNT_TAG)))
     {
       fprintf (stderr, "virtio-9p: device does not offer VIRTIO_9P_MOUNT_TAG\n");
+      v9p_release_device ();
       return ENODEV;
     }
   /* Writing guest_features = 0 would leave the mount tag undefined.
@@ -379,18 +551,28 @@ v9p_pci_init (void)
                                  | (v9p_event_idx
                                     ? (1u << VIRTIO_RING_F_EVENT_IDX) : 0));
 
-  v9p_tag_len = virtio_pci_inw (&v9p_pci, VIRTIO_PCI_CONFIG);
-  if (v9p_tag_len == 0 || v9p_tag_len > V9P_MAX_TAG_LEN)
-    {
-      fprintf (stderr, "virtio-9p: implausible tag_len %u\n", v9p_tag_len);
-      return EIO;
-    }
   {
-    unsigned i;
-    for (i = 0; i < v9p_tag_len; i++)
-      v9p_tag[i] = virtio_pci_inb (&v9p_pci, VIRTIO_PCI_CONFIG + 2 + i);
+    char tag[V9P_MAX_TAG_LEN + 1];
+    error_t err;
+
+    err = v9p_read_tag (&v9p_pci, tag, sizeof tag, &v9p_tag_len);
+    if (err)
+      {
+        fprintf (stderr, "virtio-9p: implausible mount tag\n");
+        v9p_release_device ();
+        return err;
+      }
+    /* The claim check read the same tag before the reset; a device that
+       changed its mind in between is not the one that was checked.  */
+    if (strcmp (tag, opt_mount_tag) != 0)
+      {
+        fprintf (stderr, "virtio-9p: mount tag changed to \"%s\", not the "
+                 "requested \"%s\"\n", tag, opt_mount_tag);
+        v9p_release_device ();
+        return ENODEV;
+      }
+    memcpy (v9p_tag, tag, v9p_tag_len + 1);
   }
-  v9p_tag[v9p_tag_len] = '\0';
 
   fprintf (stderr, "virtio-9p: mount tag \"%s\"\n", v9p_tag);
   /* Ack any interrupt the handshake itself raised.  */
@@ -434,18 +616,22 @@ v9p_start_device (void)
   err = v9p_pci_probe (opt_device);
   if (err)
     return err;
+  /* The handlers go up before the device is claimed: the ownership flag
+     tells them whether there is a device to give back.  */
+  v9p_install_signal_handlers ();
   err = v9p_pci_init ();
   if (err)
     return err;
+
   err = v9p_queue_setup ();
   if (err)
-    return err;
+    goto fail;
   err = virtio_pci_driver_ok (&v9p_pci);
   if (err)
-    return err;
+    goto fail;
   err = v9p_irq_install ();
   if (err)
-    return err;
+    goto fail;
   err = v9p_ios_init ();
   if (err)
     {
@@ -459,6 +645,10 @@ v9p_start_device (void)
       return err;
     }
   return 0;
+
+fail:
+  v9p_release_device ();
+  return err;
 }
 
 int

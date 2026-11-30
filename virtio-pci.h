@@ -80,6 +80,21 @@ error_t virtio_pci_probe (struct virtio_pci_dev *, const char *override);
 error_t virtio_pci_probe_ex (struct virtio_pci_dev *, const char *override,
                              const char *const *exclude, int nexclude);
 
+/* Inspect a candidate device while the probe scans for one to claim.
+   The callback runs with the device's I/O BAR enabled, so it may read
+   the device's registers and config space; it returns non-zero to
+   select that device and zero to let the scan continue with the next
+   one.  ARG is the caller's context.  A candidate the callback rejects
+   is left untouched: the scan neither resets nor claims it.  */
+typedef int (*virtio_pci_match_fn) (struct virtio_pci_dev *v, void *arg);
+
+/* Probe, choosing the device with the MATCH callback.  Several devices
+   of the same kind can sit in one guest (one virtio-9p device per
+   shared directory, for instance), and the device itself is the only
+   thing that tells them apart.  */
+error_t virtio_pci_probe_match (struct virtio_pci_dev *, const char *override,
+                                virtio_pci_match_fn match, void *arg);
+
 /* Handshake primitives; each device composes its own policy.  */
 void virtio_pci_reset (struct virtio_pci_dev *);
 void virtio_pci_set_driver (struct virtio_pci_dev *);
@@ -92,6 +107,7 @@ uint32_t virtio_pci_read_guest_features (struct virtio_pci_dev *);
 /* ISR (device-level ack) and legacy config access.  The config region is
    little-endian on the wire; the host is x86_64, so inl/outl are LE.  */
 uint8_t virtio_pci_read_isr (struct virtio_pci_dev *);
+uint8_t virtio_pci_read_status (struct virtio_pci_dev *);
 uint32_t virtio_pci_read_config (struct virtio_pci_dev *, int off);
 void virtio_pci_write_config (struct virtio_pci_dev *, int off, uint32_t val);
 uint16_t virtio_pci_read_queue_num (struct virtio_pci_dev *);

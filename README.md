@@ -102,15 +102,59 @@ In the guest:
 
 Options:
 
-- `--device=SLOT`: use the virtio-9p device at this PCI slot instead of the
-  first match
-- `--mount-tag=NAME`: require the device's mount tag to be NAME (default:
-  hostshare)
+- `--device=SLOT`: use the virtio-9p device at this PCI slot (in the
+  `0000:00:05.0` form) instead of the one carrying the requested mount
+  tag; the device there must still carry that tag
+- `--mount-tag=NAME`: serve the virtio-9p device whose mount tag is NAME
+  (default: hostshare)
+- `--force`: take the device over even if its status says another driver
+  still owns it (see below)
 - `--selftest`: bring the device up, do one 9P Tversion round trip, and exit
 
 The node is single-open (a second open gets EBUSY), matching 9pfs, which
 opens it once and duplicates the fd into input and output streams. seek and
 map are refused (ESPIPE and EOPNOTSUPP).
+
+### Several shares in one guest
+
+A guest can hold several virtio-9p devices, one per shared directory:
+
+```
+-fsdev local,id=virtfs0,path=/share0,security_model=none
+-device virtio-9p-pci,fsdev=virtfs0,mount_tag=share0
+-fsdev local,id=virtfs1,path=/share1,security_model=none
+-device virtio-9p-pci,fsdev=virtfs1,mount_tag=share1
+```
+
+The mount tag is what tells the devices apart, so each translator names
+the share it serves and picks the device carrying that tag:
+
+```
+# settrans -c /dev/virtio-9p0 /hurd/virtio-9p --mount-tag=share0
+# settrans -c /dev/virtio-9p1 /hurd/virtio-9p --mount-tag=share1
+# settrans -c /host0 /hurd/9pfs /dev/virtio-9p0
+# settrans -c /host1 /hurd/9pfs /dev/virtio-9p1
+```
+
+The tag is read from the device's config space before the device is
+touched, so a translator looking for its share never resets the other
+devices.  A translator that finds no device with the requested tag exits
+with ENODEV instead of serving somebody else's share.
+
+One driver may own one device: the device status register is zero until
+a driver claims it, and a translator that finds the device already in
+use exits with EBUSY rather than resetting the ring under its owner.
+Two drivers on one device reset each other's ring and steal each
+other's completions, which breaks both.
+
+A translator gives the device back when it exits: the normal path (the
+node is removed with `settrans -c NODE ''`) and the signal paths
+(SIGTERM, SIGINT, SIGHUP, SIGQUIT) both reset the device.  A driver
+killed with SIGKILL cannot, and the device keeps its status: the next
+translator refuses it with EBUSY, and `--force` takes it over.  Note
+that killing a translator that way also leaves the device's interrupt
+line asserted, which can wedge the guest's interrupt handling; remove
+the translator instead of killing it.
 
 ## virtio-balloon usage
 
