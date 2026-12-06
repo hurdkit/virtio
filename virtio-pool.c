@@ -39,9 +39,28 @@ virtio_pool_init (struct virtio_slot_pool *p,
 
   pthread_mutex_init (&p->lock, NULL);
   pthread_cond_init (&p->cv, NULL);
+  /* A zero slot size leaves no geometry to build (and would divide
+     by zero in the chunk packing below): reject it up front.  */
+  if (slot_size == 0)
+    {
+      fprintf (stderr, "%s: cannot allocate slot pool (zero slot size)\n",
+               name);
+      virtio_pool_release (p);
+      return EINVAL;
+    }
   /* Clamp the pool to the device-reported queue depth: a pool larger
-     than a queue would strand slots that can never be posted.  */
+     than a queue would strand slots that can never be posted.  A
+     zero clamp (no queue entries, or no slots requested) leaves no
+     pool to build: reject it before the chunk arithmetic below can
+     divide by a zero slots_per_chunk.  */
   p->nslots = queue_num < max_slots ? queue_num : max_slots;
+  if (p->nslots == 0)
+    {
+      fprintf (stderr, "%s: cannot allocate slot pool (0 slots: queue "
+               "depth %u, requested %u)\n", name, queue_num, max_slots);
+      virtio_pool_release (p);
+      return EINVAL;
+    }
 
   region = (size_t) p->nslots * slot_size;
   /* Pack slots into DMA chunks of at most VIRTIO_POOL_CHUNK_BYTES:
@@ -109,6 +128,25 @@ void
 virtio_pool_release (struct virtio_slot_pool *p)
 {
   uint16_t i;
+
+  /* Release must not run under live waiters: a thread asleep in
+     virtio_pool_wait_armed (or about to reap) touches the slot
+     tables being freed here.  Drivers drain first (blk quiesce,
+     net tx_inflight); on the init failure paths no waiter can exist
+     yet.  Fail loudly rather than free under a sleeper.  */
+  if (p->slot_waiters)
+    {
+      pthread_mutex_lock (&p->lock);
+      for (i = 0; i < p->nslots; i++)
+        if (p->slot_waiters[i] > 0)
+          {
+            fprintf (stderr, "%s: pool released with %d waiter(s) on "
+                     "slot %u\n", p->name ? p->name : "?", p->slot_waiters[i],
+                     i);
+            abort ();
+          }
+      pthread_mutex_unlock (&p->lock);
+    }
 
   if (p->chunk_va)
     for (i = 0; i < p->nchunks; i++)
