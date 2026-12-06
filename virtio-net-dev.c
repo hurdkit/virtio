@@ -244,8 +244,14 @@ vnet_tx_submit (struct vnet_dev *d, const void *frame, size_t len,
      landed, and a writer that waits arms the queue itself before it
      sleeps, in virtio_pool_wait_armed.  */
   err = virtio_pool_submit (&d->txpool, &d->txq, *slot_idx, &buf, 1, NULL);
-  if (err && arm_wait)
-    virtio_pool_disarm_wait (&d->txpool, *slot_idx);
+  if (err)
+    {
+      /* Nothing was posted: release the armed waiter (if any) and the
+         slot reservation alloc took.  */
+      if (arm_wait)
+        virtio_pool_disarm_wait (&d->txpool, *slot_idx);
+      virtio_pool_free_slot (&d->txpool, *slot_idx);
+    }
   return err;
 }
 

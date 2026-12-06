@@ -93,19 +93,28 @@
 /* Per-request DMA slot: [outhdr][data][status], so the header and status
    never need to be re-derived from the used ring's length.  One slot is
    one descriptor chain; VBLK_DATA_MAX bounds a single chain's data.  256
-   KiB keeps the round trips per byte low while the engine is serialized
-   (one chain at a time, so every chunk costs an IRQ round trip), and the
-   8-slot region stays ~2 MiB, well inside what vm_allocate_contiguous
-   provably hands out (the 9p driver uses two 4 MiB regions).  */
+   KiB keeps the round trips per byte low, and the 16-slot region stays
+   ~4 MiB, the size vm_allocate_contiguous provably hands out (the 9p
+   driver uses two 4 MiB regions).  */
 #define VBLK_DATA_MAX (256u << 10)
 #define VBLK_SLOT_SIZE (VBLK_HDR_SIZE + VBLK_DATA_MAX + 1)
-#define VBLK_MAX_REQ 8
+#define VBLK_MAX_REQ 16
+
+/* Descriptors one chain occupies: header + data + status (flush
+   chains carry no data segment, so 2).  The pool is clamped by this
+   so every reserved slot can actually be posted: a 32-entry queue
+   fits 10 data chains, not 16 slots.  */
+#define VBLK_CHAIN_DESCS 3
 
 /* Per-request interrupt wait; the fallback for a lost interrupt, not the
    normal completion path.  */
 #define VBLK_TIMEOUT 30
 
-/* I/O counters, printed at teardown and by --verbose completions.  */
+/* I/O counters, printed at teardown and by --verbose completions.
+   Every field is updated with atomic fetch-adds from the concurrent
+   device RPC threads (and config_changes from the daemon thread), so
+   plain increments would lose counts; readers load each field
+   atomically in vblk_dev_stats.  */
 struct vblk_stats {
   uint64_t reads, writes, flushes;
   uint64_t read_bytes, write_bytes;
@@ -135,12 +144,13 @@ struct vblk_dev {
   /* Request pool: the shared slot-pool engine (one contiguous DMA
      region of VBLK_MAX_REQ slots plus the head-descriptor-to-slot map
      completions are validated against, with the stale-completion
-     discard discipline).  The pool has no internal locking, and
-     serve-mode RPCs run on a single thread, so req_lock enforces
-     the one-chain-in-flight policy across alloc, post and completion
-     wait (the net driver's tx_lock discipline).  */
+     discard discipline).  The pool locks its own state, so device RPCs
+     run concurrently: each allocates a slot, posts its chain and waits
+     armed on that slot alone.  When all slots are checked out (burst
+     load, or a timed-out chain keeping its slot device-owned), the
+     caller drains completions inline and retries instead of failing
+     the RPC.  */
   struct virtio_slot_pool reqs;
-  pthread_mutex_t req_lock;
 
   struct vblk_stats stats;
 };

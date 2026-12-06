@@ -1,20 +1,28 @@
 /* virtio-pool.h: shared DMA slot-pool engine for single-request-queue
    virtio drivers.
 
-   A pool is one contiguous DMA region carved into fixed-size slots, plus
-   the two tables that make completions safe: slot_used (which slots are
-   handed out) and head2slot (which descriptor head carries which slot,
-   indexed by the used entry's id).  The post-and-wait path implements the
+   A pool is a set of per-slot DMA mappings, plus the two tables that
+   make completions safe: slot_used (which slots are handed out) and
+   head2slot (which descriptor head carries which slot, indexed by the
+   used entry's id).  The post-and-wait path implements the
    stale-completion discipline both drivers rely on: a chain whose wait
    timed out keeps its slot marked, so the device can never race a reused
    buffer, and its used entry is consumed and discarded by whichever
    request waits next (completion validation).
 
+   The DMA region of each slot is allocated on its own because the
+   kernel's contiguous allocator power-of-two rounds every request and
+   caps a single contiguous grab at the buddy allocator's largest order
+   (4 MiB); a whole pool is not guaranteed to fit and would also fail as
+   one piece.  A slot of a few hundred KiB is a trivial grab.
+
    The pool's own lock (with the arm/wait machinery below) guards the
    slot tables and completion state, so a completion reaped by one
-   thread is delivered to another thread's registered waiter; drivers
-   still serialize submission themselves (net holds tx_lock, blk
-   req_lock) to bound slot handout and submission.  */
+   thread is delivered to another thread's registered waiter.  Slot
+   handout reserves the slot under that lock (see
+   virtio_pool_alloc_slot), so drivers may submit from several threads
+   at once; each driver chooses its own policy when no slot is free
+   (net backpressures under tx_lock, blk drains and retries).  */
 
 #ifndef VIRTIO_POOL_H
 #define VIRTIO_POOL_H
@@ -29,8 +37,8 @@
 
 struct virtio_slot_pool
 {
-  char *slots;              /* one contiguous DMA region */
-  uint64_t slots_phys;
+  char **slot_va;           /* per-slot DMA mappings */
+  uint64_t *slot_pa;        /* per-slot DMA bus addresses */
   size_t slot_size;
   uint16_t nslots;          /* usable slots, clamped to the queue num */
   int *slot_used;
@@ -53,37 +61,50 @@ error_t virtio_pool_init (struct virtio_slot_pool *p,
                           uint16_t queue_num);
 void virtio_pool_release (struct virtio_slot_pool *p);
 
-/* Find a free slot: 0 with *SLOT set, or EAGAIN.  */
+/* Reserve a free slot: 0 with *SLOT set and the slot marked used, or
+   EAGAIN when every slot is reserved, in flight, or holding an
+   undelivered result.  The reservation is what makes concurrent
+   submission safe: without it two threads could check the same slot
+   free and both fill and post it.  A slot reserved here but never
+   submitted (the caller gave up) is returned with
+   virtio_pool_free_slot; a slot whose chain was posted keeps its mark
+   after a wait error (the chain may still be device-owned) and is
+   released by the reap instead.  */
 error_t virtio_pool_alloc_slot (struct virtio_slot_pool *p, uint16_t *slot);
+void virtio_pool_free_slot (struct virtio_slot_pool *p, uint16_t slot);
 
 static inline char *
 virtio_pool_slot (struct virtio_slot_pool *p, uint16_t slot)
 {
-  return p->slots + (size_t) slot * p->slot_size;
+  return p->slot_va[slot];
 }
 
 static inline uint64_t
 virtio_pool_slot_phys (struct virtio_slot_pool *p, uint16_t slot)
 {
-  return p->slots_phys + (uint64_t) slot * p->slot_size;
+  return p->slot_pa[slot];
 }
 
-/* Mark SLOT used, post BUFS as one chain, and await this chain's
-   completion, discarding completions of chains that timed out earlier.
-   On any error the slot stays marked (the chain may still be
-   device-owned); EIO means a completion that is not a posted chain.  On
-   success the marks are cleared and *USED is this chain's completion.  */
+/* Post BUFS as one chain on the slot reserved by
+   virtio_pool_alloc_slot, and (for the sync path) await this chain's
+   completion.  On any wait error the slot stays marked (the chain may
+   still be device-owned); EIO means a completion that is not a posted
+   chain.  On success the marks are cleared and *USED is this chain's
+   completion.  */
 error_t virtio_pool_post_wait (struct virtio_slot_pool *p,
                                struct virtio_queue *q, uint16_t slot,
                                const struct virtio_buf *bufs,
                                uint16_t nbufs, int timeout_sec,
                                struct virtio_used_elem *used);
 
-/* Submit a slot without waiting for completion.  Caller must coordinate
-   serialization (e.g. hold the driver submission lock).  Records the
-   completion state under the pool lock.  Returns 0 on success.  The
+/* Submit a reserved slot without waiting for completion.  Records the
+   completion state under the pool lock, then kicks the queue.  The
    chain is kicked only after its slot is registered, so a reap can
-   never observe an unregistered completion.  */
+   never observe an unregistered completion.  On failure the slot
+   stays reserved for the caller to free with virtio_pool_free_slot.
+   The allocated slot is uniquely owned by the caller, so several
+   threads may submit at once; no driver submission lock is required.
+   Returns 0 on success.  */
 error_t virtio_pool_submit (struct virtio_slot_pool *p,
                             struct virtio_queue *q, uint16_t slot,
                             const struct virtio_buf *bufs, uint16_t nbufs,

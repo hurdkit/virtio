@@ -9,7 +9,8 @@
    only bound-checked, because QEMU's virtio-blk reports the pushed length
    rather than a byte count the driver needs.
 
-   The engine is serialized: one chain outstanding at a time (MVP policy).
+   The engine is concurrent: device RPCs each own a pool slot and wait
+   armed on it (bounded by VBLK_MAX_REQ).
    Completion lookup is still by descriptor head through head2slot.  A
    request whose wait times out keeps its slot marked: the chain is
    still device-owned, so the buffers cannot be reused, and its used
@@ -20,28 +21,41 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "virtio-blk.h"
 
 error_t
 vblk_req_init (struct vblk_dev *d)
 {
-  pthread_mutex_init (&d->req_lock, NULL);
-  return virtio_pool_init (&d->reqs, &d->pci, "virtio-blk", &vblk_verbose,
-                           VBLK_MAX_REQ, VBLK_SLOT_SIZE, d->reqq.num);
+  error_t err;
+
+  /* Clamp by descriptor cost, not just queue depth: the pool may
+     reserve at most queue_num / VBLK_CHAIN_DESCS slots, or excess
+     reservations could never be posted and would stall in the alloc
+     retry while holding a slot.  queues smaller than one chain
+     (num < 3) clamp to zero and the pool init rejects them.  */
+  {
+    uint16_t max_slots = d->reqq.num / VBLK_CHAIN_DESCS;
+
+    if (max_slots > VBLK_MAX_REQ)
+      max_slots = VBLK_MAX_REQ;
+    err = virtio_pool_init (&d->reqs, &d->pci, "virtio-blk",
+                            &vblk_verbose, max_slots, VBLK_SLOT_SIZE,
+                            d->reqq.num);
+  }
+  return err;
 }
 
 void
 vblk_req_release (struct vblk_dev *d)
 {
   virtio_pool_release (&d->reqs);
-  pthread_mutex_destroy (&d->req_lock);
 }
 
-/* Build, post, and await one chain under the dev-level request mutex:
-   the server runs one thread (ports_manage_port_operations_one_thread),
-   so RPCs are not concurrent; the lock still enforces the one-chain-in-flight
-   policy here (virtio-blk.h req_lock).  DATA_LEN 0 means
+/* Build, post, and await one chain.  Device RPCs run concurrently: the
+   pool locks its own state and each waiter is armed per slot, so no
+   engine-wide lock is taken.  DATA_LEN 0 means
    the request type carries no data buffer (flush).  DATA is the
    caller's buffer: for a write it is copied into the slot before
    posting, for a read it is filled from the slot after the status is
@@ -59,11 +73,22 @@ vblk_req_one_locked (struct vblk_dev *d, uint32_t type, uint64_t sector,
   error_t err;
   uint8_t status;
 
-  err = virtio_pool_alloc_slot (&d->reqs, &slot_idx);
-  if (err)
+  /* Slots can all be checked out under burst load (or held by chains
+     that timed out and stay device-owned until their used entries
+     land): drain completions inline and retry instead of failing the
+     RPC.  */
+  for (;;)
     {
-      fprintf (stderr, "virtio-blk: no free request slot\n");
-      return err;
+      err = virtio_pool_alloc_slot (&d->reqs, &slot_idx);
+      if (! err)
+        break;
+      if (err != EAGAIN)
+        {
+          fprintf (stderr, "virtio-blk: no free request slot\n");
+          return err;
+        }
+      virtio_pool_reap (&d->reqs, &d->reqq);
+      usleep (1000);
     }
 
   base = virtio_pool_slot_phys (&d->reqs, slot_idx);
@@ -91,21 +116,43 @@ vblk_req_one_locked (struct vblk_dev *d, uint32_t type, uint64_t sector,
   bufs[n].flags = VIRTQ_DESC_F_WRITE; /* the device writes the status */
   n++;
 
-  /* The pool records the chain's head and marks the slot, then waits
-     for this chain's completion, discarding completions of requests
-     that timed out earlier.  A timeout keeps the slot marked: the chain
-     is still device-owned and its buffers must not be handed to another
-     request while the device may still be writing them.  If it never
-     lands, the pool exhausts its slots and fails loudly instead of
-     corrupting a live request.  */
-  err = virtio_pool_post_wait (&d->reqs, &d->reqq, slot_idx, bufs, n,
-                               VBLK_TIMEOUT, used);
+  /* Arm the waiter before submitting: another engine thread's reap can
+     consume this chain's completion in the submit-to-wait window, and
+     with no waiter registered the pool discards it, so this request
+     would burn its full timeout for a completion that already landed.
+     A timeout keeps the slot marked: the chain is still device-owned
+     and its buffers must not be handed to another request while the
+     device may still be writing them.  If it never lands, the pool
+     exhausts its slots and fails loudly instead of corrupting a live
+     request.  */
+  virtio_pool_arm_wait (&d->reqs, slot_idx);
+  err = virtio_pool_submit (&d->reqs, &d->reqq, slot_idx, bufs, n, NULL);
+  if (err)
+    {
+      /* Submit failed before the pool posted the chain: the slot is
+         still only reserved, so release the armed waiter and the
+         reservation itself.  */
+      virtio_pool_disarm_wait (&d->reqs, slot_idx);
+      virtio_pool_free_slot (&d->reqs, slot_idx);
+      return err;
+    }
+  err = virtio_pool_wait_armed (&d->reqs, &d->reqq, slot_idx, VBLK_TIMEOUT,
+                                used);
   if (err)
     {
       if (err == EIO)
-        d->stats.bad_completions++;
+        __atomic_fetch_add (&d->stats.bad_completions, 1,
+                            __ATOMIC_RELAXED);
       else
-        d->stats.errors++;
+        {
+          __atomic_fetch_add (&d->stats.errors, 1, __ATOMIC_RELAXED);
+          if (err == ETIMEDOUT)
+            fprintf (stderr, "virtio-blk: %s sector %llu: chain timeout "
+                     "(%ds), slot kept device-owned\n",
+                     type == VBLK_T_IN ? "read" : type == VBLK_T_OUT
+                     ? "write" : "flush",
+                     (unsigned long long) sector, VBLK_TIMEOUT);
+        }
       return err;
     }
 
@@ -115,7 +162,7 @@ vblk_req_one_locked (struct vblk_dev *d, uint32_t type, uint64_t sector,
     {
       fprintf (stderr, "virtio-blk: completion id %u (len %u) is not a "
               "posted chain\n", used->id, used->len);
-      d->stats.bad_completions++;
+      __atomic_fetch_add (&d->stats.bad_completions, 1, __ATOMIC_RELAXED);
       return EIO;
     }
 
@@ -127,7 +174,7 @@ vblk_req_one_locked (struct vblk_dev *d, uint32_t type, uint64_t sector,
                type == VBLK_T_IN ? "read" : type == VBLK_T_OUT ? "write"
                : "flush",
                (unsigned long long) sector, status);
-      d->stats.errors++;
+      __atomic_fetch_add (&d->stats.errors, 1, __ATOMIC_RELAXED);
       if (status == VBLK_S_IOERR)
         return EIO;
       if (status == VBLK_S_UNSUPP)
@@ -145,13 +192,10 @@ vblk_req_one (struct vblk_dev *d, uint32_t type, uint64_t sector,
               uint32_t data_len, int data_writable, void *data,
               struct virtio_used_elem *used)
 {
-  error_t err;
-
-  pthread_mutex_lock (&d->req_lock);
-  err = vblk_req_one_locked (d, type, sector, data_len, data_writable,
-                             data, used);
-  pthread_mutex_unlock (&d->req_lock);
-  return err;
+  /* Concurrent entry: the pool locks its own state and each waiter is
+     armed per slot (see the struct comment in virtio-blk.h).  */
+  return vblk_req_one_locked (d, type, sector, data_len, data_writable,
+                              data, used);
 }
 
 /* Chunked read/write: one descriptor chain per chunk, bounded by the
@@ -201,13 +245,13 @@ vblk_req_rw (struct vblk_dev *d, int is_write, uint64_t sector, void *data,
 
   if (is_write)
     {
-      d->stats.writes++;
-      d->stats.write_bytes += done;
+      __atomic_fetch_add (&d->stats.writes, 1, __ATOMIC_RELAXED);
+      __atomic_fetch_add (&d->stats.write_bytes, done, __ATOMIC_RELAXED);
     }
   else
     {
-      d->stats.reads++;
-      d->stats.read_bytes += done;
+      __atomic_fetch_add (&d->stats.reads, 1, __ATOMIC_RELAXED);
+      __atomic_fetch_add (&d->stats.read_bytes, done, __ATOMIC_RELAXED);
     }
   return 0;
 }
@@ -221,6 +265,6 @@ vblk_req_flush (struct vblk_dev *d)
   err = vblk_req_one (d, VBLK_T_FLUSH, 0, 0, 0, NULL, &used);
   if (err)
     return err;
-  d->stats.flushes++;
+  __atomic_fetch_add (&d->stats.flushes, 1, __ATOMIC_RELAXED);
   return 0;
 }

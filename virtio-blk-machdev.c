@@ -450,10 +450,9 @@ vblk_demuxer (mach_msg_header_t *inp, mach_msg_header_t *outp)
 
 /* Device ports (machdev_device_bucket) are served by this thread pool;
    the trivfs control/protid ports (port_bucket) by
-   machdev_trivfs_server_loop in the main thread.  The multithread
-   server keeps a blocked read from stalling device_open for other
-   clients; request concurrency is bounded by the engine's serialized
-   one-chain-at-a-time discipline under req_lock.  */
+   machdev_trivfs_server_loop in the main thread.  Device RPCs run
+   concurrently: each engine chain owns a pool slot and waits armed on
+   it, bounded by VBLK_MAX_REQ (virtio-blk.h).  */
 static void *
 vblk_device_server (void *arg)
 {

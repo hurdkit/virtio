@@ -155,7 +155,7 @@ vblk_dev_reread_config (struct vblk_dev *d)
       d->capacity = capacity;
       d->size_bytes = capacity * VBLK_SECTOR_SIZE;
     }
-  d->stats.config_changes++;
+  __atomic_fetch_add (&d->stats.config_changes, 1, __ATOMIC_RELAXED);
 }
 
 /* Read/write with the MVP alignment and bound policy: whole transfer
@@ -224,8 +224,30 @@ vblk_dev_quiesce (struct vblk_dev *d)
   vblk_req_release (d);
 }
 
+static struct vblk_stats vblk_stats_snapshot;
+
 const struct vblk_stats *
 vblk_dev_stats (struct vblk_dev *d)
 {
-  return &d->stats;
+  /* Snapshot each counter with an atomic load: the RPC threads update
+     them concurrently, so handing out the live struct would race the
+     teardown print.  The snapshot is per-device storage reused on
+     every call, valid until the next call on the same device.  */
+  vblk_stats_snapshot.reads =
+    __atomic_load_n (&d->stats.reads, __ATOMIC_RELAXED);
+  vblk_stats_snapshot.writes =
+    __atomic_load_n (&d->stats.writes, __ATOMIC_RELAXED);
+  vblk_stats_snapshot.flushes =
+    __atomic_load_n (&d->stats.flushes, __ATOMIC_RELAXED);
+  vblk_stats_snapshot.read_bytes =
+    __atomic_load_n (&d->stats.read_bytes, __ATOMIC_RELAXED);
+  vblk_stats_snapshot.write_bytes =
+    __atomic_load_n (&d->stats.write_bytes, __ATOMIC_RELAXED);
+  vblk_stats_snapshot.errors =
+    __atomic_load_n (&d->stats.errors, __ATOMIC_RELAXED);
+  vblk_stats_snapshot.bad_completions =
+    __atomic_load_n (&d->stats.bad_completions, __ATOMIC_RELAXED);
+  vblk_stats_snapshot.config_changes =
+    __atomic_load_n (&d->stats.config_changes, __ATOMIC_RELAXED);
+  return &vblk_stats_snapshot;
 }

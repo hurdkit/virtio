@@ -25,6 +25,18 @@ virtio_pool_init (struct virtio_slot_pool *p,
   p->verbose = verbose;
   p->slot_size = slot_size;
 
+  /* Null every pointer before any allocation: release() is the one
+     unwinder and must be safe from the first failure on.  */
+  p->slot_va = NULL;
+  p->slot_pa = NULL;
+  p->head2slot = NULL;
+  p->slot_used = NULL;
+  p->slot_done = NULL;
+  p->slot_result = NULL;
+  p->slot_error = NULL;
+  p->slot_waiters = NULL;
+  p->pool_error_seq = 0;
+
   pthread_mutex_init (&p->lock, NULL);
   pthread_cond_init (&p->cv, NULL);
   /* Clamp the pool to the device-reported queue depth: a pool larger
@@ -32,14 +44,32 @@ virtio_pool_init (struct virtio_slot_pool *p,
   p->nslots = queue_num < max_slots ? queue_num : max_slots;
 
   region = (size_t) p->nslots * slot_size;
-  err = virtio_dma_alloc (pci, region, (void **) &p->slots, &p->slots_phys);
-  if (err)
+  p->slot_va = calloc (p->nslots, sizeof *p->slot_va);
+  p->slot_pa = calloc (p->nslots, sizeof *p->slot_pa);
+  if (!p->slot_va || !p->slot_pa)
     {
-      fprintf (stderr, "%s: cannot allocate slot pool (%zu)\n", name,
-               region);
+      virtio_pool_release (p);
       return ENOMEM;
     }
-  memset (p->slots, 0, region);
+  /* One contiguous region for the whole pool does not scale: the
+     kernel's contiguous allocator power-of-two rounds the request and
+     caps a grab at the buddy allocator's largest order (4 MiB).  Each
+     slot maps on its own, and a partial failure unwinds what already
+     succeeded.  */
+  for (i = 0; i < p->nslots; i++)
+    {
+      err = virtio_dma_alloc (pci, slot_size,
+                              (void **) &p->slot_va[i], &p->slot_pa[i]);
+      if (err)
+        {
+          fprintf (stderr, "%s: cannot allocate slot pool (%zu bytes in "
+                   "%u slots, failed at %u)\n", name, region, p->nslots, i);
+          p->nslots = i;
+          virtio_pool_release (p);
+          return err;
+        }
+      memset (p->slot_va[i], 0, slot_size);
+    }
 
   p->head2slot = malloc ((size_t) queue_num * sizeof (uint16_t));
   p->slot_used = malloc ((size_t) p->nslots * sizeof (int));
@@ -69,6 +99,17 @@ virtio_pool_init (struct virtio_slot_pool *p,
 void
 virtio_pool_release (struct virtio_slot_pool *p)
 {
+  uint16_t i;
+
+  if (p->slot_va)
+    for (i = 0; i < p->nslots; i++)
+      if (p->slot_va[i])
+        vm_deallocate (mach_task_self (), (vm_address_t) p->slot_va[i],
+                       p->slot_size);
+  free (p->slot_va);
+  p->slot_va = NULL;
+  free (p->slot_pa);
+  p->slot_pa = NULL;
   free (p->head2slot);
   p->head2slot = NULL;
   free (p->slot_used);
@@ -83,12 +124,6 @@ virtio_pool_release (struct virtio_slot_pool *p)
   p->slot_waiters = NULL;
   pthread_cond_destroy (&p->cv);
   pthread_mutex_destroy (&p->lock);
-  if (p->slots)
-    {
-      vm_deallocate (mach_task_self (), (vm_address_t) p->slots,
-                     (vm_size_t) p->nslots * p->slot_size);
-      p->slots = NULL;
-    }
 }
 
 error_t
@@ -101,12 +136,24 @@ virtio_pool_alloc_slot (struct virtio_slot_pool *p, uint16_t *slot)
   for (i = 0; i < p->nslots; i++)
     if (!p->slot_used[i] && !p->slot_done[i])
       {
+        /* Reserve under the lock, not at submit time: submission fills
+           and posts the slot unlocked, so a check-only handout would
+           let two concurrent submitters take the same slot.  */
+        p->slot_used[i] = 1;
         *slot = i;
         err = 0;
         break;
       }
   pthread_mutex_unlock (&p->lock);
   return err;
+}
+
+void
+virtio_pool_free_slot (struct virtio_slot_pool *p, uint16_t slot)
+{
+  pthread_mutex_lock (&p->lock);
+  p->slot_used[slot] = 0;
+  pthread_mutex_unlock (&p->lock);
 }
 
 error_t
@@ -143,7 +190,8 @@ virtio_pool_submit (struct virtio_slot_pool *p, struct virtio_queue *q,
 
   pthread_mutex_lock (&p->lock);
   p->head2slot[head] = slot;
-  p->slot_used[slot] = 1;
+  /* slot_used is already set: alloc reserved the slot, so another
+     submitter cannot have taken it in the fill/post window.  */
   p->slot_done[slot] = 0;
   p->slot_error[slot] = 0;
   pthread_mutex_unlock (&p->lock);
