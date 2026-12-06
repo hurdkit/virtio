@@ -392,9 +392,14 @@ vblk_emul_map (void *d, vm_prot_t prot, vm_offset_t offset,
   return vblk_hurd_map (&p->hurd, prot, offset, size, pager, unmap);
 }
 
-/* S_startup_dosync (libmachdev) calls this at system shutdown: flush
-   the device's volatile cache when the flush feature was negotiated;
-   otherwise the engine holds nothing back and this is a no-op.  */
+/* S_startup_dosync (libmachdev) calls this at system shutdown.
+   Flush first so the device cache is durable, then quiesce: drain
+   in-flight RPCs, reset the device, and free the DMA pools before
+   libmachdev's trivfs_goaway exits the task.  Quiesce is terminal
+   (it seals the request gate), which is correct here because dosync
+   only fires on the shutdown path.  Without it the machdev build
+   freed nothing -- exit plus the kernel reclaiming the task was the
+   only teardown, racing the detached device-server thread.  */
 static void
 vblk_emul_sync (void)
 {
@@ -402,6 +407,8 @@ vblk_emul_sync (void)
 
   for (i = 0; i < machdev_ndevs; i++)
     vblk_dev_flush (machdev_devs[i]);
+  for (i = 0; i < machdev_ndevs; i++)
+    vblk_dev_quiesce (machdev_devs[i]);
 }
 
 /* Field order follows struct machdev_device_emulation_ops.  */
