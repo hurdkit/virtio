@@ -21,6 +21,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "virtio-blk.h"
@@ -53,6 +54,71 @@ vblk_req_release (struct vblk_dev *d)
   virtio_pool_release (&d->reqs);
 }
 
+/* Reserve a request slot, draining completions inline while every
+   slot is checked out (burst load, or chains that timed out and stay
+   device-owned until their used entries land).  The wait is bounded:
+   slots held by chains that never complete would otherwise spin the
+   RPC thread forever, so after VBLK_SLOT_WAIT_SEC the caller fails
+   loudly instead.  Teardown also ends the wait: quiesce sets stopping,
+   and a waiter that has not reserved yet must not start touching the
+   pool once the drain has begun.  */
+static error_t
+vblk_req_alloc_slot (struct vblk_dev *d, uint16_t *slot_idx)
+{
+  struct timespec deadline;
+  error_t err;
+
+  clock_gettime (CLOCK_REALTIME, &deadline);
+  deadline.tv_sec += VBLK_SLOT_WAIT_SEC;
+
+  for (;;)
+    {
+      if (__atomic_load_n (&d->stopping, __ATOMIC_SEQ_CST))
+        return EIO;
+      err = virtio_pool_alloc_slot (&d->reqs, slot_idx);
+      if (! err)
+        return 0;
+      if (err != EAGAIN)
+        {
+          fprintf (stderr, "virtio-blk: no free request slot\n");
+          return err;
+        }
+      /* Drain completions and sleep under the pool lock: the predicate
+         (a free slot) must be rechecked under the same lock the reap
+         broadcasts p->cv under, or a slot freed between the reap above
+         and the sleep below broadcasts to no sleeper and this thread
+         would sleep out the full bound despite a free slot.  Holding
+         reqs.lock across reap+recheck+timedwait closes that window:
+         any freeing reap either lands before the recheck (seen) or
+         broadcasts after the wait begins (wakes us).  Spurious
+         wakeups just retry.  */
+      pthread_mutex_lock (&d->reqs.lock);
+      virtio_pool_reap_locked (&d->reqs, &d->reqq);
+      err = virtio_pool_alloc_slot_locked (&d->reqs, slot_idx);
+      if (! err)
+        {
+          pthread_mutex_unlock (&d->reqs.lock);
+          return 0;
+        }
+      {
+        struct timespec now;
+        clock_gettime (CLOCK_REALTIME, &now);
+        if (now.tv_sec > deadline.tv_sec
+            || (now.tv_sec == deadline.tv_sec
+                && now.tv_nsec >= deadline.tv_nsec))
+          {
+            pthread_mutex_unlock (&d->reqs.lock);
+            fprintf (stderr, "virtio-blk: no free request slot after %d "
+                     "seconds (%u slots device-owned)\n",
+                     VBLK_SLOT_WAIT_SEC, d->reqs.nslots);
+            return ETIMEDOUT;
+          }
+      }
+      pthread_cond_timedwait (&d->reqs.cv, &d->reqs.lock, &deadline);
+      pthread_mutex_unlock (&d->reqs.lock);
+    }
+}
+
 /* Build, post, and await one chain.  Device RPCs run concurrently: the
    pool locks its own state and each waiter is armed per slot, so no
    engine-wide lock is taken.  DATA_LEN 0 means
@@ -73,23 +139,9 @@ vblk_req_one_locked (struct vblk_dev *d, uint32_t type, uint64_t sector,
   error_t err;
   uint8_t status;
 
-  /* Slots can all be checked out under burst load (or held by chains
-     that timed out and stay device-owned until their used entries
-     land): drain completions inline and retry instead of failing the
-     RPC.  */
-  for (;;)
-    {
-      err = virtio_pool_alloc_slot (&d->reqs, &slot_idx);
-      if (! err)
-        break;
-      if (err != EAGAIN)
-        {
-          fprintf (stderr, "virtio-blk: no free request slot\n");
-          return err;
-        }
-      virtio_pool_reap (&d->reqs, &d->reqq);
-      usleep (1000);
-    }
+  err = vblk_req_alloc_slot (d, &slot_idx);
+  if (err)
+    return err;
 
   base = virtio_pool_slot_phys (&d->reqs, slot_idx);
   slot = virtio_pool_slot (&d->reqs, slot_idx);
@@ -192,10 +244,34 @@ vblk_req_one (struct vblk_dev *d, uint32_t type, uint64_t sector,
               uint32_t data_len, int data_writable, void *data,
               struct virtio_used_elem *used)
 {
-  /* Concurrent entry: the pool locks its own state and each waiter is
-     armed per slot (see the struct comment in virtio-blk.h).  */
-  return vblk_req_one_locked (d, type, sector, data_len, data_writable,
-                              data, used);
+  error_t err;
+
+  /* Teardown gate: enter by CAS-incrementing inflight, but only
+     while stopping is clear -- a separate check-then-increment would
+     let a request slip between quiesce's store and its drain poll and
+     touch the pool after quiesce freed it.  Quiesce seals the gate by
+     CAS-ing inflight to a negative sentinel (see vblk_dev_quiesce);
+     the CAS here fails against the sentinel, and the stopping load
+     is the fast path for the common already-closed case.  The pool
+     locks its own state and each waiter is armed per slot, so no
+     engine-wide lock is taken.  */
+  {
+    int cur = __atomic_load_n (&d->inflight, __ATOMIC_SEQ_CST);
+
+    for (;;)
+      {
+        if (cur < 0 || __atomic_load_n (&d->stopping, __ATOMIC_SEQ_CST))
+          return EIO;
+        if (__atomic_compare_exchange_n (&d->inflight, &cur, cur + 1, 0,
+                                         __ATOMIC_SEQ_CST,
+                                         __ATOMIC_SEQ_CST))
+          break;
+      }
+  }
+  err = vblk_req_one_locked (d, type, sector, data_len, data_writable,
+                             data, used);
+  __atomic_fetch_sub (&d->inflight, 1, __ATOMIC_SEQ_CST);
+  return err;
 }
 
 /* Chunked read/write: one descriptor chain per chunk, bounded by the

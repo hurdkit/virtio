@@ -71,6 +71,12 @@ void virtio_pool_release (struct virtio_slot_pool *p);
    after a wait error (the chain may still be device-owned) and is
    released by the reap instead.  */
 error_t virtio_pool_alloc_slot (struct virtio_slot_pool *p, uint16_t *slot);
+/* As virtio_pool_alloc_slot, but the caller holds p->lock: lets a
+   waiter recheck the free-slot predicate under the lock it then
+   sleeps on (p->cv), so a freeing reap cannot broadcast between the
+   check and the sleep.  */
+error_t virtio_pool_alloc_slot_locked (struct virtio_slot_pool *p,
+                                       uint16_t *slot);
 void virtio_pool_free_slot (struct virtio_slot_pool *p, uint16_t slot);
 
 static inline char *

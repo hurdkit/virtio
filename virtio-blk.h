@@ -110,6 +110,19 @@
    normal completion path.  */
 #define VBLK_TIMEOUT 30
 
+/* Bound on waiting for a free request slot when every slot is checked
+   out: one chain timeout, after which the caller fails loudly instead
+   of spinning forever behind chains that may never complete.  */
+#define VBLK_SLOT_WAIT_SEC 30
+
+/* Poll cadence for in-flight requests to drain at teardown
+   (milliseconds); slot waiting sleeps on the pool condvar.  */
+#define VBLK_DRAIN_POLL_MS 100
+
+/* Teardown drain bound: in-flight waits end at their own VBLK_TIMEOUT
+   deadline, so this only needs to outlast one.  */
+#define VBLK_DRAIN_TIMEOUT_SEC (VBLK_TIMEOUT + 5)
+
 /* I/O counters, printed at teardown and by --verbose completions.
    Every field is updated with atomic fetch-adds from the concurrent
    device RPC threads (and config_changes from the daemon thread), so
@@ -151,6 +164,17 @@ struct vblk_dev {
      caller drains completions inline and retries instead of failing
      the RPC.  */
   struct virtio_slot_pool reqs;
+
+  /* Teardown gate, mirrored from the net driver's stopping/tx_inflight
+     discipline: every request enters by CAS-incrementing inflight only
+     while stopping is clear, and quiesce closes the gate by
+     CAS-sealing inflight to a negative sentinel before draining, so a
+     request racing teardown either is counted in the drain or fails
+     at the gate -- never touches the pool after quiesce observed zero.
+     Both fields are atomic because RPC threads read them while the
+     teardown thread writes and polls them.  */
+  int stopping;
+  int inflight;
 
   struct vblk_stats stats;
 };

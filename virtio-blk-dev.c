@@ -13,6 +13,8 @@
 
 #include <errno.h>
 #include <stdio.h>
+#include <time.h>
+#include <unistd.h>
 
 #include "virtio-blk.h"
 
@@ -220,6 +222,60 @@ vblk_dev_flush (struct vblk_dev *d)
 void
 vblk_dev_quiesce (struct vblk_dev *d)
 {
+  struct timespec deadline;
+
+  /* Close the gate first: new requests fail at the engine entry, and
+     any thread still waiting for a slot breaks out of its retry loop.
+     In-flight requests are counted in d->inflight, so the pool must
+     not be freed until they leave — a waiter still asleep in
+     virtio_pool_wait_armed would touch freed slot tables, and a chain
+     still device-owned would DMA into freed memory.  Each waiter ends
+     at its own VBLK_TIMEOUT deadline, which the drain bound outlasts;
+     the device reset in virtio_irq_uninstall then stills any chain a
+     timeout left device-owned before the DMA goes.  */
+  __atomic_store_n (&d->stopping, 1, __ATOMIC_SEQ_CST);
+  pthread_mutex_lock (&d->reqq.lock);
+  pthread_cond_broadcast (&d->reqq.cv);
+  pthread_mutex_unlock (&d->reqq.lock);
+
+  /* Drain, sealing the gate as soon as the count reaches zero: the
+     seal CAS (inflight 0 -> -1) is the last gate action, attempted
+     inside this loop, because entrants that win the entry CAS against
+     stopping are still counted here until the seal lands.  After the
+     seal the entry CAS always fails, so the zero observed here cannot
+     be overtaken by a late increment.  On deadline expiry the gate
+     stays unsealed and the device reset below stills any chain a
+     timeout left device-owned before the DMA goes.  */
+  clock_gettime (CLOCK_REALTIME, &deadline);
+  deadline.tv_sec += VBLK_DRAIN_TIMEOUT_SEC;
+  for (;;)
+    {
+      int cur = __atomic_load_n (&d->inflight, __ATOMIC_SEQ_CST);
+      struct timespec now;
+
+      if (cur < 0)
+        break;
+      if (cur == 0)
+        {
+          if (__atomic_compare_exchange_n (&d->inflight, &cur, -1, 0,
+                                           __ATOMIC_SEQ_CST,
+                                           __ATOMIC_SEQ_CST))
+            break;
+          continue;
+        }
+      clock_gettime (CLOCK_REALTIME, &now);
+      if (now.tv_sec > deadline.tv_sec
+          || (now.tv_sec == deadline.tv_sec
+              && now.tv_nsec >= deadline.tv_nsec))
+        {
+          fprintf (stderr, "virtio-blk: quiesce: %d request(s) still in "
+                   "flight after %ds, resetting device before freeing "
+                   "the pool\n", cur, VBLK_DRAIN_TIMEOUT_SEC);
+          break;
+        }
+      usleep (VBLK_DRAIN_POLL_MS * 1000);
+    }
+
   virtio_irq_uninstall (&d->irq);
   vblk_req_release (d);
 }

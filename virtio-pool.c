@@ -127,12 +127,10 @@ virtio_pool_release (struct virtio_slot_pool *p)
 }
 
 error_t
-virtio_pool_alloc_slot (struct virtio_slot_pool *p, uint16_t *slot)
+virtio_pool_alloc_slot_locked (struct virtio_slot_pool *p, uint16_t *slot)
 {
   uint16_t i;
-  error_t err = EAGAIN;
 
-  pthread_mutex_lock (&p->lock);
   for (i = 0; i < p->nslots; i++)
     if (!p->slot_used[i] && !p->slot_done[i])
       {
@@ -141,9 +139,18 @@ virtio_pool_alloc_slot (struct virtio_slot_pool *p, uint16_t *slot)
            let two concurrent submitters take the same slot.  */
         p->slot_used[i] = 1;
         *slot = i;
-        err = 0;
-        break;
+        return 0;
       }
+  return EAGAIN;
+}
+
+error_t
+virtio_pool_alloc_slot (struct virtio_slot_pool *p, uint16_t *slot)
+{
+  error_t err;
+
+  pthread_mutex_lock (&p->lock);
+  err = virtio_pool_alloc_slot_locked (p, slot);
   pthread_mutex_unlock (&p->lock);
   return err;
 }
@@ -249,11 +256,28 @@ virtio_pool_reap_locked_impl (struct virtio_slot_pool *p,
             p->slot_result[slot] = used;
             p->slot_error[slot] = 0;
             p->slot_done[slot] = 1;
-            pthread_cond_broadcast (&p->cv);
           }
         else
           {
             p->slot_done[slot] = 0;
+          }
+        /* A reap freed this slot: wake slot-waiters (and armed
+           waiters) sleeping on the pool condvar.  Done for both
+           branches -- with a waiter the slot is freed for reuse once
+           the result is collected, without one it is free now.  */
+        pthread_cond_broadcast (&p->cv);
+        if (p->slot_waiters[slot] > 0)
+          {
+            /* Also wake queue sleepers: the IRQ handler narrows by
+               used_idx vs last_used, which this reap just advanced,
+               so its wakeup may never fire for the waiter that owns
+               this stored result.  Lock order here is p->lock then
+               q->lock, the order every reap already uses for error
+               broadcasts; waiters never take p->lock while holding
+               q->lock (see virtio_pool_wait_armed).  */
+            pthread_mutex_lock (&q->lock);
+            pthread_cond_broadcast (&q->cv);
+            pthread_mutex_unlock (&q->lock);
           }
       }
     }
