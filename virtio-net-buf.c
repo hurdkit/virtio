@@ -6,7 +6,8 @@
    without MRG_RXBUF: QEMU refuses to deliver a frame that does not fit
    the posted buffer, which the length validation below counts as a drop.
 
-   TX: one contiguous DMA region of `hdr + frame cap` slots.  Submission
+   TX: the shared slot pool of `hdr + frame cap` slots, packed into
+   256 KiB DMA chunks by virtio_pool_init.  Submission
    is serialized under tx_lock, but the lock is released before waiting
    for completion so writers can pipeline frames; the slot count bounds
    the in-flight frames.  A slot whose completion timed out stays marked

@@ -27,8 +27,8 @@ virtio_pool_init (struct virtio_slot_pool *p,
 
   /* Null every pointer before any allocation: release() is the one
      unwinder and must be safe from the first failure on.  */
-  p->slot_va = NULL;
-  p->slot_pa = NULL;
+  p->chunk_va = NULL;
+  p->chunk_pa = NULL;
   p->head2slot = NULL;
   p->slot_used = NULL;
   p->slot_done = NULL;
@@ -44,31 +44,40 @@ virtio_pool_init (struct virtio_slot_pool *p,
   p->nslots = queue_num < max_slots ? queue_num : max_slots;
 
   region = (size_t) p->nslots * slot_size;
-  p->slot_va = calloc (p->nslots, sizeof *p->slot_va);
-  p->slot_pa = calloc (p->nslots, sizeof *p->slot_pa);
-  if (!p->slot_va || !p->slot_pa)
+  /* Pack slots into DMA chunks of at most VIRTIO_POOL_CHUNK_BYTES:
+     one grab for the whole pool hits the 4 MiB buddy-order cap,
+     and one grab per small slot pays a page each.  A slot at or
+     above the chunk size gets a chunk of its own (slots_per_chunk
+     clamps to 1).  */
+  p->slots_per_chunk = VIRTIO_POOL_CHUNK_BYTES / slot_size;
+  if (p->slots_per_chunk == 0)
+    p->slots_per_chunk = 1;
+  if (p->slots_per_chunk > p->nslots)
+    p->slots_per_chunk = p->nslots;
+  p->nchunks = (uint16_t) ((p->nslots + p->slots_per_chunk - 1)
+                           / p->slots_per_chunk);
+  p->chunk_size = (size_t) p->slots_per_chunk * slot_size;
+  p->chunk_va = calloc (p->nchunks, sizeof *p->chunk_va);
+  p->chunk_pa = calloc (p->nchunks, sizeof *p->chunk_pa);
+  if (!p->chunk_va || !p->chunk_pa)
     {
       virtio_pool_release (p);
       return ENOMEM;
     }
-  /* One contiguous region for the whole pool does not scale: the
-     kernel's contiguous allocator power-of-two rounds the request and
-     caps a grab at the buddy allocator's largest order (4 MiB).  Each
-     slot maps on its own, and a partial failure unwinds what already
-     succeeded.  */
-  for (i = 0; i < p->nslots; i++)
+  for (i = 0; i < p->nchunks; i++)
     {
-      err = virtio_dma_alloc (pci, slot_size,
-                              (void **) &p->slot_va[i], &p->slot_pa[i]);
+      err = virtio_dma_alloc (pci, p->chunk_size,
+                              (void **) &p->chunk_va[i], &p->chunk_pa[i]);
       if (err)
         {
           fprintf (stderr, "%s: cannot allocate slot pool (%zu bytes in "
-                   "%u slots, failed at %u)\n", name, region, p->nslots, i);
-          p->nslots = i;
+                   "%u slots, failed at chunk %u)\n", name, region,
+                   p->nslots, i);
+          p->nchunks = i;
           virtio_pool_release (p);
           return err;
         }
-      memset (p->slot_va[i], 0, slot_size);
+      memset (p->chunk_va[i], 0, p->chunk_size);
     }
 
   p->head2slot = malloc ((size_t) queue_num * sizeof (uint16_t));
@@ -101,15 +110,15 @@ virtio_pool_release (struct virtio_slot_pool *p)
 {
   uint16_t i;
 
-  if (p->slot_va)
-    for (i = 0; i < p->nslots; i++)
-      if (p->slot_va[i])
-        vm_deallocate (mach_task_self (), (vm_address_t) p->slot_va[i],
-                       p->slot_size);
-  free (p->slot_va);
-  p->slot_va = NULL;
-  free (p->slot_pa);
-  p->slot_pa = NULL;
+  if (p->chunk_va)
+    for (i = 0; i < p->nchunks; i++)
+      if (p->chunk_va[i])
+        vm_deallocate (mach_task_self (), (vm_address_t) p->chunk_va[i],
+                       p->chunk_size);
+  free (p->chunk_va);
+  p->chunk_va = NULL;
+  free (p->chunk_pa);
+  p->chunk_pa = NULL;
   free (p->head2slot);
   p->head2slot = NULL;
   free (p->slot_used);
@@ -161,21 +170,6 @@ virtio_pool_free_slot (struct virtio_slot_pool *p, uint16_t slot)
   pthread_mutex_lock (&p->lock);
   p->slot_used[slot] = 0;
   pthread_mutex_unlock (&p->lock);
-}
-
-error_t
-virtio_pool_post_wait (struct virtio_slot_pool *p,
-                       struct virtio_queue *q, uint16_t slot,
-                       const struct virtio_buf *bufs,
-                       uint16_t nbufs, int timeout_sec,
-                       struct virtio_used_elem *used)
-{
-  error_t err;
-
-  err = virtio_pool_submit (p, q, slot, bufs, nbufs, NULL);
-  if (err)
-    return err;
-  return virtio_pool_wait_slot (p, q, slot, timeout_sec, used);
 }
 
 error_t

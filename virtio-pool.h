@@ -1,8 +1,9 @@
 /* virtio-pool.h: shared DMA slot-pool engine for single-request-queue
    virtio drivers.
 
-   A pool is a set of per-slot DMA mappings, plus the two tables that
-   make completions safe: slot_used (which slots are handed out) and
+   A pool is a set of DMA chunks, each holding slots_per_chunk
+   consecutive fixed-size slots, plus the two tables that make
+   completions safe: slot_used (which slots are handed out) and
    head2slot (which descriptor head carries which slot, indexed by the
    used entry's id).  The post-and-wait path implements the
    stale-completion discipline both drivers rely on: a chain whose wait
@@ -10,11 +11,14 @@
    buffer, and its used entry is consumed and discarded by whichever
    request waits next (completion validation).
 
-   The DMA region of each slot is allocated on its own because the
-   kernel's contiguous allocator power-of-two rounds every request and
-   caps a single contiguous grab at the buddy allocator's largest order
-   (4 MiB); a whole pool is not guaranteed to fit and would also fail as
-   one piece.  A slot of a few hundred KiB is a trivial grab.
+   Slots are grouped into chunks of at most VIRTIO_POOL_CHUNK_BYTES
+   because the kernel's contiguous allocator caps a single grab at
+   the buddy allocator's largest order (4 MiB): a whole pool in one
+   grab is not guaranteed to fit and would also fail as one piece.
+   Chunking keeps every grab at or below one small buddy block and
+   amortizes the page rounding of small slots (the net TX pool packs
+   ~170 1.5 KiB slots per chunk instead of one page per slot).  A
+   slot at or above the chunk size simply gets a chunk of its own.
 
    The pool's own lock (with the arm/wait machinery below) guards the
    slot tables and completion state, so a completion reaped by one
@@ -35,12 +39,25 @@
 /* Sentinel for "no slot"; valid slots are below the clamped count.  */
 #define VIRTIO_POOL_NO_SLOT 0xffff
 
+/* Upper bound on one contiguous DMA grab: slots are packed into
+   chunks no larger than this, so every allocation stays a small
+   buddy order (see the file comment).  */
+#define VIRTIO_POOL_CHUNK_BYTES (256u << 10)
+
 struct virtio_slot_pool
 {
-  char **slot_va;           /* per-slot DMA mappings */
-  uint64_t *slot_pa;        /* per-slot DMA bus addresses */
+  /* DMA chunks: chunk c holds slots [c*slots_per_chunk,
+     min(nslots, (c+1)*slots_per_chunk)), so a slot's address is its
+     chunk base plus its offset within the chunk.  chunk_size is the
+     requested bytes per chunk (slots_per_chunk * slot_size), kept so
+     release deallocates exactly what init mapped.  */
+  char **chunk_va;          /* per-chunk DMA mappings */
+  uint64_t *chunk_pa;       /* per-chunk DMA bus addresses */
   size_t slot_size;
   uint16_t nslots;          /* usable slots, clamped to the queue num */
+  uint16_t slots_per_chunk;
+  uint16_t nchunks;
+  size_t chunk_size;
   int *slot_used;
   uint16_t *head2slot;      /* indexed by descriptor head (q->num) */
   int *slot_done;
@@ -82,26 +99,16 @@ void virtio_pool_free_slot (struct virtio_slot_pool *p, uint16_t slot);
 static inline char *
 virtio_pool_slot (struct virtio_slot_pool *p, uint16_t slot)
 {
-  return p->slot_va[slot];
+  return p->chunk_va[slot / p->slots_per_chunk]
+         + (size_t) (slot % p->slots_per_chunk) * p->slot_size;
 }
 
 static inline uint64_t
 virtio_pool_slot_phys (struct virtio_slot_pool *p, uint16_t slot)
 {
-  return p->slot_pa[slot];
+  return p->chunk_pa[slot / p->slots_per_chunk]
+         + (uint64_t) (slot % p->slots_per_chunk) * p->slot_size;
 }
-
-/* Post BUFS as one chain on the slot reserved by
-   virtio_pool_alloc_slot, and (for the sync path) await this chain's
-   completion.  On any wait error the slot stays marked (the chain may
-   still be device-owned); EIO means a completion that is not a posted
-   chain.  On success the marks are cleared and *USED is this chain's
-   completion.  */
-error_t virtio_pool_post_wait (struct virtio_slot_pool *p,
-                               struct virtio_queue *q, uint16_t slot,
-                               const struct virtio_buf *bufs,
-                               uint16_t nbufs, int timeout_sec,
-                               struct virtio_used_elem *used);
 
 /* Submit a reserved slot without waiting for completion.  Records the
    completion state under the pool lock, then kicks the queue.  The

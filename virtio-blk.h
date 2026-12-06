@@ -92,10 +92,11 @@
 
 /* Per-request DMA slot: [outhdr][data][status], so the header and status
    never need to be re-derived from the used ring's length.  One slot is
-   one descriptor chain; VBLK_DATA_MAX bounds a single chain's data.  256
-   KiB keeps the round trips per byte low, and the 16-slot region stays
-   ~4 MiB, the size vm_allocate_contiguous provably hands out (the 9p
-   driver uses two 4 MiB regions).  */
+   one descriptor chain; VBLK_DATA_MAX bounds a single chain's data.
+   The slot is a whole number of sectors: 512 sectors of data
+   (256 KiB) plus the 16-byte header and status byte round the
+   slot to 65 pages, so the data capacity keeps the full 256 KiB
+   and the chunk allocator maps one slot per chunk.  */
 #define VBLK_DATA_MAX (256u << 10)
 #define VBLK_SLOT_SIZE (VBLK_HDR_SIZE + VBLK_DATA_MAX + 1)
 #define VBLK_MAX_REQ 16
@@ -154,15 +155,15 @@ struct vblk_dev {
   uint64_t size_bytes;
   uint32_t max_transfer; /* effective per-request data cap, bytes */
 
-  /* Request pool: the shared slot-pool engine (one contiguous DMA
-     region of VBLK_MAX_REQ slots plus the head-descriptor-to-slot map
-     completions are validated against, with the stale-completion
-     discard discipline).  The pool locks its own state, so device RPCs
-     run concurrently: each allocates a slot, posts its chain and waits
+  /* Request pool: the shared slot-pool engine (VBLK_MAX_REQ slots in
+     256 KiB DMA chunks plus the head-descriptor-to-slot map completions
+     are validated against, with the stale-completion discard
+     discipline).  The pool locks its own state, so device RPCs run
+     concurrently: each allocates a slot, posts its chain and waits
      armed on that slot alone.  When all slots are checked out (burst
      load, or a timed-out chain keeping its slot device-owned), the
-     caller drains completions inline and retries instead of failing
-     the RPC.  */
+     caller drains completions inline and retries, bounded by
+     VBLK_SLOT_WAIT_SEC.  */
   struct virtio_slot_pool reqs;
 
   /* Teardown gate, mirrored from the net driver's stopping/tx_inflight

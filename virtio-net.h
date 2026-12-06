@@ -174,12 +174,12 @@ struct vnet_dev {
   uint16_t rx_retired[VNET_RX_SLOTS];
   uint16_t rx_nretired;
 
-  /* TX pool: the shared slot-pool engine (one contiguous DMA region, one
-     device-readable buffer per slot, head2slot completion mapping with
-     the stale-discard wait discipline).  Submissions are serialized by
-     tx_lock; the pool's slot count bounds the in-flight frames, and
-     timed-out slots stay marked so the device never races a reused
-     buffer.  */
+  /* TX pool: the shared slot-pool engine (slots packed into 256 KiB
+     DMA chunks, one device-readable buffer per slot, head2slot
+     completion mapping with the stale-discard wait discipline).
+     Submissions are serialized by tx_lock; the pool's slot count
+     bounds the in-flight frames, and timed-out slots stay marked so
+     the device never races a reused buffer.  */
   struct virtio_slot_pool txpool;
   pthread_mutex_t tx_lock;
 
