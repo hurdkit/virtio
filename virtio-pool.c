@@ -399,12 +399,22 @@ virtio_pool_wait_armed (struct virtio_slot_pool *p, struct virtio_queue *q,
 
   for (;;)
     {
+      int reaped;
+
       pthread_mutex_lock (&p->lock);
-      virtio_pool_reap_locked_impl (p, q);
+      reaped = virtio_pool_reap_locked_impl (p, q);
       werr = virtio_pool_wait_collect (p, slot, used, observed_seq);
       pthread_mutex_unlock (&p->lock);
       if (werr != EAGAIN)
         return werr;
+      if (reaped > 0)
+        {
+          /* Progress without our result: loop to collect again and to
+             republish the EVENT_IDX arm after consumption, instead of
+             sleeping on a ring the reap may have just emptied under
+             this waiter.  */
+          continue;
+        }
 
       /* Sleep only armed.  The drain above left the ring empty, so
          publishing the consumed position makes the next completion
@@ -414,8 +424,25 @@ virtio_pool_wait_armed (struct virtio_slot_pool *p, struct virtio_queue *q,
          broadcasts under: a completion that lands between the arm and
          the wait is either seen by the recheck or signals the condvar
          once the wait has begun.  Without the recheck a wakeup that
-         arrives between the drain and the wait is lost to it.  */
+         arrives between the drain and the wait is lost to it.
+
+         The pool-side recheck below closes the second race (see its
+         comment).  */
       token = virtio_queue_enable_used_cb_prepare (q);
+      /* Pool-side recheck before the queue sleep, in lock order
+         p->lock only (never p->lock under q->lock: reapers take
+         p->lock then q->lock, and inverting it deadlocks).  A result
+         stored by another thread's reap between the drain above and
+         here is visible now; the reap's q->cv broadcast then covers
+         the window after this recheck, so neither the narrowed IRQ
+         wakeup nor the EVENT_IDX arm is needed to deliver it.  */
+      pthread_mutex_lock (&p->lock);
+      if (p->slot_done[slot] || p->pool_error_seq != observed_seq)
+        {
+          pthread_mutex_unlock (&p->lock);
+          continue;
+        }
+      pthread_mutex_unlock (&p->lock);
       pthread_mutex_lock (&q->lock);
       if (virtio_queue_poll_used (q, token))
         {
