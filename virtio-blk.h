@@ -116,6 +116,18 @@
    of spinning forever behind chains that may never complete.  */
 #define VBLK_SLOT_WAIT_SEC 30
 
+/* Flush-barrier lag bound: generations are taken before the slot
+   wait, so a thread starved for a slot does not bound how many
+   later generations complete ahead of it.  Entry waits while
+   next_gen - done_gen reaches this window (half the one-word
+   bitset), so a completion's bit index stays < 64 by construction
+   and the outside-window path in vblk_req_gen_done is unreachable
+   in correct operation.  The gate is also the backpressure that
+   keeps outstanding generations near the pool depth: without it,
+   every concurrent RPC thread could hold a taken-but-unsubmitted
+   generation for up to VBLK_SLOT_WAIT_SEC.  */
+#define VBLK_GEN_WINDOW 32
+
 /* Poll cadence for in-flight requests to drain at teardown
    (milliseconds); slot waiting sleeps on the pool condvar.  */
 #define VBLK_DRAIN_POLL_MS 100
@@ -176,6 +188,25 @@ struct vblk_dev {
      teardown thread writes and polls them.  */
   int stopping;
   int inflight;
+
+  /* Flush barrier: every request takes a generation on entry and
+    marks it done on exit, under flush_lock.  done_gen is the highest
+    contiguous completed generation; flush_done_bits holds
+    out-of-order completions ahead of it (bit i = generation
+    done_gen+1+i).  A flush snapshots next_gen-1 and waits for
+    done_gen to reach it, so it covers exactly the requests submitted
+    before it.  The generation is taken BEFORE the slot wait, so
+    generations outstanding are not bounded by the pool slots: a
+    thread starved for a slot (up to VBLK_SLOT_WAIT_SEC) lets unlim-
+    ited later generations complete ahead of it.  VBLK_GEN_WINDOW
+    bounds that lag instead -- entry blocks while next_gen is a full
+    window ahead of done_gen -- so no completion can fall outside
+    the one-word bitset.  See virtio-blk-req.c.  */
+    pthread_mutex_t flush_lock;
+    pthread_cond_t flush_cv;
+    uint64_t next_gen;    /* generation the next request takes */
+    uint64_t done_gen;    /* highest contiguous completed generation */
+    uint64_t flush_done_bits;
 
   struct vblk_stats stats;
 };

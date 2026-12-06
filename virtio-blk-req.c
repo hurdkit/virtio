@@ -31,6 +31,11 @@ vblk_req_init (struct vblk_dev *d)
 {
   error_t err;
 
+  pthread_mutex_init (&d->flush_lock, NULL);
+  pthread_cond_init (&d->flush_cv, NULL);
+  d->next_gen = 1;
+  d->done_gen = 0;
+  d->flush_done_bits = 0;
   /* Clamp by descriptor cost, not just queue depth: the pool may
      reserve at most queue_num / VBLK_CHAIN_DESCS slots, or excess
      reservations could never be posted and would stall in the alloc
@@ -45,6 +50,11 @@ vblk_req_init (struct vblk_dev *d)
                             &vblk_verbose, max_slots, VBLK_SLOT_SIZE,
                             d->reqq.num);
   }
+  if (err)
+    {
+      pthread_cond_destroy (&d->flush_cv);
+      pthread_mutex_destroy (&d->flush_lock);
+    }
   return err;
 }
 
@@ -52,6 +62,8 @@ void
 vblk_req_release (struct vblk_dev *d)
 {
   virtio_pool_release (&d->reqs);
+  pthread_cond_destroy (&d->flush_cv);
+  pthread_mutex_destroy (&d->flush_lock);
 }
 
 /* Reserve a request slot, draining completions inline while every
@@ -239,12 +251,125 @@ vblk_req_one_locked (struct vblk_dev *d, uint32_t type, uint64_t sector,
   return 0;
 }
 
+/* Flush barrier bookkeeping.  Every chain takes the next generation
+   on entry; on exit it marks that generation done.  done_gen advances
+   only over a contiguous run of finished generations, so a flush that
+   snapshots next_gen-1 waits for exactly the requests submitted
+   before it -- never for later ones, and never returns while an
+   earlier write is still in flight (the virtio-blk flush contract:
+   the flush request reaches the device only after the writes it must
+   make durable have completed; the device then flushes its cache).
+   The generation is taken before the chain is posted, under the same
+   lock the flush snapshots under, so submission order and generation
+   order agree.  A failed chain still marks its generation done: the
+   barrier is about ordering, not success, and a gap would wedge every
+   later flush.
+   The generation is also taken before the slot wait, so outstanding
+   generations are NOT bounded by the pool slots (VBLK_MAX_REQ): a
+   thread that loses the slot race repeatedly waits out its bounded
+   slot wait holding an early generation while later generations
+   complete past it without limit.  VBLK_GEN_WINDOW bounds that lag
+   at entry (see vblk_req_one): the frontier can fall at most a
+   window behind next_gen, so a completion's bit index stays inside
+   the one-word bitset.  The earlier claim that pool slots bounded
+   the lag was wrong -- it only bounds chains that hold a slot, not
+   taken-but-unsubmitted generations -- and in the guest it let the
+   frontier freeze permanently once completions overtook the window:
+   dropped bits never fold in, every later flush timed out its
+   drain, and slot-pool exhaustion followed.  */
+/* Record GEN (taken on entry) as finished.  Completions land out of
+   order, so generations ahead of the contiguous frontier go into the
+   one-word bitset and fold in when the gap closes; without the bitset
+   a fast completion behind a slow one would be forgotten and done_gen
+   would never reach it.  Bit i is generation done_gen+1+i, so every
+   frontier step shifts the word down by one generation; without the
+   shift on the direct-completion step, completions recorded ahead of
+   the frontier would keep stale indices and never fold in.  The
+   entry gate (VBLK_GEN_WINDOW in vblk_req_one) keeps every un-folded
+   completion within the word, so the outside-window branch below is
+   dead in correct operation; it stays as a loud guard for caller
+   accounting bugs, and its frozen frontier then fails every later
+   flush drain by timeout instead of silently losing the completion.
+   Caller holds no lock.  */
+static void
+vblk_req_gen_done (struct vblk_dev *d, uint64_t gen)
+{
+  pthread_mutex_lock (&d->flush_lock);
+  if (gen == d->done_gen + 1)
+    {
+      for (;;)
+        {
+          d->done_gen++;
+          d->flush_done_bits >>= 1;
+          if ((d->flush_done_bits & 1u) == 0)
+            break;
+        }
+      /* The bit just folded in is now counted in done_gen; clear it
+         so the word again holds only generations ahead of the
+         frontier.  (The shift above already moved every other bit
+         down by one; bit 0 after the loop is the next live bit.)  */
+      d->flush_done_bits &= ~(uint64_t) 1;
+      pthread_cond_broadcast (&d->flush_cv);
+    }
+  else if (gen > d->done_gen + 1)
+    {
+      uint64_t idx = gen - d->done_gen - 1;
+
+      if (idx < 64)
+        d->flush_done_bits |= (uint64_t) 1 << idx;
+      else
+        {
+          /* Outside the one-word window: keep the frontier honest by
+             refusing to advance past a generation we cannot record.
+             The drain wait times out and reports it.  */
+          fprintf (stderr, "virtio-blk: flush: generation %llu outside "
+                   "the completion window (done %llu)\n",
+                   (unsigned long long) gen,
+                   (unsigned long long) d->done_gen);
+        }
+    }
+  pthread_mutex_unlock (&d->flush_lock);
+}
+
+static error_t
+vblk_req_wait_drain (struct vblk_dev *d, uint64_t target)
+{
+  struct timespec deadline;
+  int werr;
+
+  clock_gettime (CLOCK_REALTIME, &deadline);
+  deadline.tv_sec += VBLK_TIMEOUT;
+
+  pthread_mutex_lock (&d->flush_lock);
+  while (d->done_gen < target)
+    {
+      werr = pthread_cond_timedwait (&d->flush_cv, &d->flush_lock,
+                                     &deadline);
+      if (werr != 0)
+        {
+          pthread_mutex_unlock (&d->flush_lock);
+          fprintf (stderr, "virtio-blk: flush: requests up to generation "
+                   "%llu did not drain within %ds\n",
+                   (unsigned long long) target, VBLK_TIMEOUT);
+          return ETIMEDOUT;
+        }
+      if (__atomic_load_n (&d->stopping, __ATOMIC_SEQ_CST))
+        {
+          pthread_mutex_unlock (&d->flush_lock);
+          return EIO;
+        }
+    }
+  pthread_mutex_unlock (&d->flush_lock);
+  return 0;
+}
+
 static error_t
 vblk_req_one (struct vblk_dev *d, uint32_t type, uint64_t sector,
               uint32_t data_len, int data_writable, void *data,
               struct virtio_used_elem *used)
 {
   error_t err;
+  uint64_t gen;
 
   /* Teardown gate: enter by CAS-incrementing inflight, but only
      while stopping is clear -- a separate check-then-increment would
@@ -254,7 +379,9 @@ vblk_req_one (struct vblk_dev *d, uint32_t type, uint64_t sector,
      the CAS here fails against the sentinel, and the stopping load
      is the fast path for the common already-closed case.  The pool
      locks its own state and each waiter is armed per slot, so no
-     engine-wide lock is taken.  */
+     engine-wide lock is taken.  The generation is taken under
+     flush_lock before inflight is published, so a flush snapshot
+     either includes this request or not at all.  */
   {
     int cur = __atomic_load_n (&d->inflight, __ATOMIC_SEQ_CST);
 
@@ -268,8 +395,50 @@ vblk_req_one (struct vblk_dev *d, uint32_t type, uint64_t sector,
           break;
       }
   }
+  /* Take the generation under flush_lock, gated on the frontier lag:
+     while next_gen is a full window ahead of done_gen, sleep on
+     flush_cv (broadcast by every frontier advance in
+     vblk_req_gen_done) instead of taking a generation whose
+     completion could land outside the one-word bitset.  The wait is
+     bounded like the slot wait: teardown (stopping) fails it with
+     EIO, and the deadline fails it with ETIMEDOUT rather than
+     spinning forever behind a frontier that never advances (device
+     wedged: its lagging generations end at their own VBLK_TIMEOUT,
+     which then advances the frontier and releases this wait).  No
+     slot is held here, so a thread parked on teardown fails cleanly
+     without touching the pool.  */
+  {
+    struct timespec deadline;
+    int werr = 0;
+
+    clock_gettime (CLOCK_REALTIME, &deadline);
+    deadline.tv_sec += VBLK_SLOT_WAIT_SEC;
+    pthread_mutex_lock (&d->flush_lock);
+    while (d->next_gen - d->done_gen >= VBLK_GEN_WINDOW)
+      {
+        if (__atomic_load_n (&d->stopping, __ATOMIC_SEQ_CST))
+          {
+            pthread_mutex_unlock (&d->flush_lock);
+            __atomic_fetch_sub (&d->inflight, 1, __ATOMIC_SEQ_CST);
+            return EIO;
+          }
+        werr = pthread_cond_timedwait (&d->flush_cv, &d->flush_lock,
+                                       &deadline);
+        if (werr != 0)
+          break;
+      }
+    if (werr != 0)
+      {
+        pthread_mutex_unlock (&d->flush_lock);
+        __atomic_fetch_sub (&d->inflight, 1, __ATOMIC_SEQ_CST);
+        return ETIMEDOUT;
+      }
+    gen = d->next_gen++;
+    pthread_mutex_unlock (&d->flush_lock);
+  }
   err = vblk_req_one_locked (d, type, sector, data_len, data_writable,
                              data, used);
+  vblk_req_gen_done (d, gen);
   __atomic_fetch_sub (&d->inflight, 1, __ATOMIC_SEQ_CST);
   return err;
 }
@@ -336,7 +505,26 @@ error_t
 vblk_req_flush (struct vblk_dev *d)
 {
   struct virtio_used_elem used;
+  uint64_t target;
   error_t err;
+
+  /* Barrier first: snapshot the generation frontier under flush_lock
+     (the same lock generations are taken under, so the snapshot is
+     exactly the set of chains submitted before this call) and wait
+     for every one of them to finish.  Only then post the flush chain:
+     reaching the device after the writes it must make durable have
+     completed is what makes the flush a barrier rather than just
+     another concurrent chain.  Requests submitted after the snapshot
+     are not covered and do not delay this flush.  */
+  pthread_mutex_lock (&d->flush_lock);
+  target = d->next_gen - 1;
+  pthread_mutex_unlock (&d->flush_lock);
+  if (target > 0)
+    {
+      err = vblk_req_wait_drain (d, target);
+      if (err)
+        return err;
+    }
 
   err = vblk_req_one (d, VBLK_T_FLUSH, 0, 0, 0, NULL, &used);
   if (err)
