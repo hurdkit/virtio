@@ -343,11 +343,21 @@ virtio_serve_run (const struct virtio_serve_ops *ops, void *dev,
 
   /* devnode's loop: trivfs_goaway returns EBUSY while clients are
      attached and only exits (inside trivfs_goaway) when the translator
-     is told to go away for good.  */
+     is told to go away for good.  Drivers that opt in to concurrent
+     RPCs (blk) get the multithread manager with the same thread/global
+     timeouts as the machdev device server; everyone else keeps the
+     single-threaded loop.  Both managers return when no messages
+     remain, so the goaway check below still applies.  */
   do
     {
-      ports_manage_port_operations_one_thread (virtio_serve_bucket,
-                                               virtio_serve_demuxer, 0);
+      if (serve_ops->multithread)
+        ports_manage_port_operations_multithread (virtio_serve_bucket,
+                                                  virtio_serve_demuxer,
+                                                  1000 * 60 * 2,
+                                                  1000 * 60 * 10, 0);
+      else
+        ports_manage_port_operations_one_thread (virtio_serve_bucket,
+                                                 virtio_serve_demuxer, 0);
     }
   while (trivfs_goaway (virtio_serve_fsys, 0) == EBUSY);
 

@@ -57,6 +57,12 @@ struct virtio_serve_ops
      keeps libports' default behavior (interrupt notified RPCs), which
      is what the blk server has always used.  */
   void (*dead_name) (mach_port_t dead_name);
+  /* Serve RPCs from a thread pool instead of the single server thread.
+     Opt-in per driver: only drivers whose handlers are safe under
+     concurrent RPCs (blk: pool locking, atomic stats, CAS teardown
+     gate, flush barrier) may set this; net stays single-threaded
+     until its filter walk is audited for it.  */
+  int multithread;
 };
 
 /* Become the translator and serve forever; called with DEV brought up.

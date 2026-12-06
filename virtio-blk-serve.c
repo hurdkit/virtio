@@ -123,6 +123,10 @@ static const struct virtio_serve_ops vblk_serve_ops =
   .handle_close = vblk_handle_close,
   .quiesce = (void (*) (void *)) vblk_dev_quiesce,
   .dead_name = NULL,
+  /* The blk engine is concurrent-safe (pool locking, atomic stats,
+     CAS teardown gate, flush barrier), so device RPCs run on the
+     thread pool like the machdev build.  */
+  .multithread = 1,
 };
 
 /* --- device interface ------------------------------------------------  */
