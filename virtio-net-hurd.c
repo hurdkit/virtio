@@ -373,11 +373,12 @@ vnet_build_rcv_msg (struct net_rcv_msg *msg, const char *frame,
 }
 
 /* Deliver to one open handle: evaluate every registered filter and send
-   the frame to each accepting receive port.  The send is COPY_SEND with a
-   zero timeout (eth-multiplexer's deliver_msg): queue pressure drops the
-   frame with a counter instead of stalling the virtio RX path, and a
-   failed send deallocates the unconsumed copy.  Delivered and failed
-   send counts accumulate into the caller's tallies.  */
+   the frame to each accepting receive port.  The send is COPY_SEND with
+   a short blocking timeout (VNET_RX_SEND_TIMEOUT_MS): queue pressure
+   backpressures the RX thread briefly instead of dropping the frame,
+   which otherwise collapses bulk streams into retransmit timeouts,
+   and a failed send deallocates the unconsumed copy.  Delivered and
+   failed send counts accumulate into the caller's tallies.  */
 static void
 vnet_hurd_rx_one (struct vnet_hurd *h, const char *frame, size_t frame_len,
                   struct net_rcv_msg *template, int *template_built,
@@ -438,8 +439,8 @@ vnet_hurd_rx_one (struct vnet_hurd *h, const char *frame, size_t frame_len,
       m->msg_hdr.msgh_remote_port = dest;
       mr = mach_msg ((mach_msg_header_t *) m,
                      MACH_SEND_MSG | MACH_SEND_TIMEOUT,
-                     m->msg_hdr.msgh_size, 0, MACH_PORT_NULL, 0,
-                     MACH_PORT_NULL);
+                     m->msg_hdr.msgh_size, VNET_RX_SEND_TIMEOUT_MS,
+                     MACH_PORT_NULL, 0, MACH_PORT_NULL);
       if (mr == MACH_MSG_SUCCESS)
         {
           h->dev->stats.rx_delivered++;

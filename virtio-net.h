@@ -113,6 +113,25 @@
    One second is the lost-interrupt fallback for TX.  */
 #define VNET_TX_TIMEOUT 1
 
+/* Bound on waiting for a free TX slot when every slot is checked out:
+   the writer sleeps on the pool condvar (broadcast by each freeing
+   reap) instead of failing with EAGAIN for pfinet to spin on.  One
+   second matches the TX completion fallback; a stalled backend then
+   still surfaces as D_WOULD_BLOCK/D_IO_ERROR via the timeout.  */
+#define VNET_TX_SLOT_WAIT_SEC 1
+
+/* NET_RCV_MSG send timeout (milliseconds) when delivering an accepted
+   frame to a filter's receive port.  Zero (drop on a full queue, the
+   eth-multiplexer shape) collapses bulk RX: under sustained load the
+   consumer drains slower than the device fills, every excess frame
+   drops, and the peer's TCP retransmit timer throttles the stream to
+   ~1-3 MiB/s despite a healthy datapath.  A short blocking send turns
+   drops into backpressure: the RX thread waits for queue space
+   (bounded, so a dead consumer cannot wedge RX forever) and the
+   stream stays in fast retransmit.  Only on timeout does the frame
+   drop, counted as a delivery failure.  */
+#define VNET_RX_SEND_TIMEOUT_MS 10
+
 /* Bounded retries for RX replenish after a slot detach (K3).  */
 #define VNET_RX_REPLENISH_RETRIES 3
 

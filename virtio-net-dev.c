@@ -17,6 +17,7 @@
 #include <errno.h>
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "virtio-net.h"
@@ -188,8 +189,9 @@ vnet_dev_link_up (struct vnet_dev *d)
    whose wait timed out stays marked so the device can never race a
    reused buffer.  Default is netdde-style fire-and-forget: the frame is
    queued and later submissions reap its completion, so the slot count
-   bounds the in-flight frames and a stalled backend becomes EAGAIN
-   backpressure instead of a per-frame stall.  With --sync the writer
+   bounds the in-flight frames and a stalled backend becomes bounded
+   condvar backpressure (VNET_TX_SLOT_WAIT_SEC) instead of a per-frame
+   stall or an EAGAIN the caller must spin on.  With --sync the writer
    waits for the backend completion and tracks the wait in tx_inflight
    so teardown does not free the pool under a sleeper.  QEMU pushes TX
    completions with used.len = 0 (hw/net/virtio-net.c), so the length is
@@ -213,16 +215,42 @@ vnet_tx_submit (struct vnet_dev *d, const void *frame, size_t len,
   err = virtio_pool_alloc_slot (&d->txpool, slot_idx);
   if (err)
     {
-      /* Reap any completions that landed since the last submission
-         before declaring exhaustion.  */
-      virtio_pool_reap (&d->txpool, &d->txq);
-      err = virtio_pool_alloc_slot (&d->txpool, slot_idx);
-      if (err)
+      /* Every slot is checked out: sleep on the pool condvar until a
+         reap frees one (each freeing reap broadcasts p->cv), bounded
+         by VNET_TX_SLOT_WAIT_SEC.  Reap and recheck run under
+         txpool.lock, the lock the reap broadcasts under, so a slot
+         freed between the reap and the sleep cannot be missed (the
+         blk alloc_slot discipline).  Failing with EAGAIN here instead
+         made pfinet spin-retry under sustained TX pressure while the
+         device drained at full speed.  Teardown (stopping) ends the
+         wait with EIO.  Caller holds tx_lock; the sleep releases
+         txpool.lock only, so other submitters queue behind tx_lock
+         rather than racing the freed slot.  */
+      struct timespec deadline;
+
+      clock_gettime (CLOCK_REALTIME, &deadline);
+      deadline.tv_sec += VNET_TX_SLOT_WAIT_SEC;
+      pthread_mutex_lock (&d->txpool.lock);
+      for (;;)
         {
-          /* Only reachable after prior timeouts left every slot marked.  */
-          fprintf (stderr, "virtio-net: no free TX slot\n");
-          return EAGAIN;
+          if (__atomic_load_n (&d->stopping, __ATOMIC_SEQ_CST))
+            {
+              pthread_mutex_unlock (&d->txpool.lock);
+              return EIO;
+            }
+          virtio_pool_reap_locked (&d->txpool, &d->txq);
+          err = virtio_pool_alloc_slot_locked (&d->txpool, slot_idx);
+          if (! err)
+            break;
+          if (pthread_cond_timedwait (&d->txpool.cv, &d->txpool.lock,
+                                      &deadline) != 0)
+            {
+              pthread_mutex_unlock (&d->txpool.lock);
+              fprintf (stderr, "virtio-net: no free TX slot\n");
+              return EAGAIN;
+            }
         }
+      pthread_mutex_unlock (&d->txpool.lock);
     }
 
   slot = virtio_pool_slot (&d->txpool, *slot_idx);
