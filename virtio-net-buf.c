@@ -20,11 +20,61 @@
    dereferenced.  */
 
 #include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "virtio-net.h"
+
+/* Live stats readout cadence (RX loop iterations between dumps).
+   The counters in struct vnet_stats otherwise print only at
+   teardown, which makes RX drop attribution impossible on a
+   long-lived --serve daemon; dumping to /tmp/vnet-stats mirrors
+   pfinet's /tmp/pfinet-stats. Gated by --stats (vnet_stats_dump,
+   off by default); counting is unconditional (see
+   virtio-net-hurd.c delivery path). */
+#define VNET_STATS_DUMP_EVERY 8192
+#define VNET_STATS_PATH "/tmp/vnet-stats"
+
+static void
+vnet_dump_stats (struct vnet_dev *d)
+{
+  char buf[1024];
+  int len, fd;
+
+  /* Single-writer fields are safe to read from the RX thread;
+     bad_completions is atomic-updated but read here once per dump,
+     a torn read only skews the printout. */
+  len = snprintf (buf, sizeof buf,
+                  "rx=%llu rx_bytes=%llu rx_bad=%llu delivered=%llu "
+                  "delivery_attempt_fail=%llu tx=%llu tx_bytes=%llu tx_err=%llu "
+                  "bad_completions=%llu poll_passes=%llu idle_waits=%llu "
+                  "wait_timeouts=%llu rearm_races=%llu\n",
+                  (unsigned long long) d->stats.rx_packets,
+                  (unsigned long long) d->stats.rx_bytes,
+                  (unsigned long long) d->stats.rx_bad,
+                  (unsigned long long) d->stats.rx_delivered,
+                  (unsigned long long) d->stats.rx_delivery_fail,
+                  (unsigned long long) d->stats.tx_packets,
+                  (unsigned long long) d->stats.tx_bytes,
+                  (unsigned long long) d->stats.tx_errors,
+                  (unsigned long long) d->stats.bad_completions,
+                  (unsigned long long) d->stats.rx_poll_passes,
+                  (unsigned long long) d->stats.rx_idle_waits,
+                  (unsigned long long) d->stats.rx_wait_timeouts,
+                  (unsigned long long) d->stats.rx_rearm_races);
+  if (len < 0)
+    return;
+  fd = open (VNET_STATS_PATH, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+  if (fd < 0)
+    return;
+  if (len >= (int) sizeof buf)
+    len = sizeof buf - 1;
+  (void) write (fd, buf, len);
+  close (fd);
+}
 
 /* The header the device reads/writes at buffer start: zeroed for
    no-offload TX (flags=0, GSO_NONE), validated as present for RX.  */
@@ -390,6 +440,8 @@ vnet_buf_rx_poll_once (struct vnet_dev *d)
 void
 vnet_buf_rx_loop (struct vnet_dev *d)
 {
+  unsigned long iter = 0;
+
   /* Atomic load: stopping is written by the teardown thread (quiesce
      or the daemon stop path) while this loop runs.  */
   while (!__atomic_load_n (&d->stopping, __ATOMIC_SEQ_CST))
@@ -398,5 +450,12 @@ vnet_buf_rx_loop (struct vnet_dev *d)
         vnet_buf_rx_poll_once (d);
       else
         vnet_buf_rx_legacy_once (d);
+      /* Periodic live readout when --stats was given; see
+         VNET_STATS_DUMP_EVERY. */
+      if (vnet_stats_dump && ++iter >= VNET_STATS_DUMP_EVERY)
+        {
+          iter = 0;
+          vnet_dump_stats (d);
+        }
     }
 }

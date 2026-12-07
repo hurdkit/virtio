@@ -32,6 +32,7 @@ const char *argp_program_version = "virtio-net 0.1";
 int vnet_verbose;
 int vnet_event_idx = 1;
 int vnet_tx_sync;
+int vnet_stats_dump;
 
 /* Keys for the long-only options; 0 would not distinguish them.  */
 enum {
@@ -40,7 +41,8 @@ enum {
   OPT_SERVE,
   OPT_NAME,
   OPT_EVENT_IDX,
-  OPT_NO_EVENT_IDX
+  OPT_NO_EVENT_IDX,
+  OPT_STATS
 };
 
 static const char *opt_device;
@@ -80,6 +82,9 @@ static const struct argp_option options[] =
   {"sync", 'S', 0, 0,
    "Wait for each transmitted frame's backend completion (synchronous "
    "TX); default is netdde-style fire-and-forget"},
+  {"stats", OPT_STATS, 0, 0,
+   "Periodically dump I/O counters to /tmp/vnet-stats (off by default; "
+   "counting itself is always on, this only gates the readout)"},
   {"verbose", 'v', 0, 0,
    "Log deliveries, completions, and port activity"},
   {0}
@@ -117,6 +122,9 @@ parse_opt (int key, char *arg, struct argp_state *state)
     case OPT_NO_EVENT_IDX:
       vnet_event_idx = 0;
       break;
+    case OPT_STATS:
+      vnet_stats_dump = 1;
+      break;
     case 'S':
       vnet_tx_sync = 1;
       break;
@@ -131,7 +139,8 @@ static const struct argp argp =
 {
   options, parse_opt,
   "[--device=SLOT] [--selftest [--selftest-traffic]] [--status] "
-  "[--serve [--name=NAME]] [--sync] [--event-idx] [--no-event-idx] [--verbose]",
+  "[--serve [--name=NAME]] [--sync] [--event-idx] [--no-event-idx] "
+  "[--stats] [--verbose]",
   "Virtio network driver: raw Ethernet I/O on QEMU's virtio-net PCI "
   "device (0x1af4:0x1000), with the Mach net-device semantics layer and "
   "a Mach device translator mode for Hurd network stacks"
@@ -606,7 +615,7 @@ vnet_selftest (int traffic)
     const struct vnet_stats *s = vnet_dev_stats (&vnet);
 
     printf ("counters: rx %llu (%llu bytes, %llu bad, %llu delivered, "
-            "%llu delivery failures), tx %llu (%llu bytes)\n",
+            "%llu failed send attempts), tx %llu (%llu bytes)\n",
             (unsigned long long) s->rx_packets,
             (unsigned long long) s->rx_bytes,
             (unsigned long long) s->rx_bad,
@@ -731,7 +740,7 @@ main (int argc, char **argv)
 
     fprintf (stderr,
              "virtio-net: rx %llu packets (%llu bytes, %llu bad, %llu "
-             "delivered, %llu delivery failures), tx %llu packets "
+             "delivered, %llu failed send attempts), tx %llu packets "
              "(%llu bytes, %llu errors), bad completions %llu, config "
              "changes %llu\n",
              (unsigned long long) s->rx_packets,

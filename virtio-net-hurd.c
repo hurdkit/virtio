@@ -84,6 +84,7 @@ vnet_hurd_init (struct vnet_hurd *h, struct vnet_dev *d)
   queue_init (&h->filters.if_rcv_port_list);
   queue_init (&h->filters.if_snd_port_list);
   pthread_mutex_init (&h->lock, NULL);
+  h->spool_head = h->spool_tail = h->spool_count = 0;
   return 0;
 }
 
@@ -123,6 +124,14 @@ vnet_hurd_close (struct vnet_hurd *h)
      (and drops our send right) then.  */
   h->opened = 0;
   h->mode = 0;
+  /* Drop any spooled frames: their destinations belong to the
+     closing client, and the embedded handle is reused on reopen
+     without re-init, so stale entries would block the drain head
+     forever.  Taking h->lock serializes against the RX thread's
+     drain (registry -> h->lock order, as in rx_all). */
+  pthread_mutex_lock (&h->lock);
+  h->spool_head = h->spool_tail = h->spool_count = 0;
+  pthread_mutex_unlock (&h->lock);
   return 0;
 }
 
@@ -372,13 +381,90 @@ vnet_build_rcv_msg (struct net_rcv_msg *msg, const char *frame,
   msg->sent = 0;
 }
 
+/* Try one send of MESSAGE to DEST with TIMEOUT_MS.  On copied
+   success the kernel took the message; on timeout the message comes
+   back with one unconsumed reference, released here.  Returns 1 on
+   delivery, 0 otherwise. */
+static int
+vnet_rx_try_send (struct vnet_hurd *h, struct net_rcv_msg *m,
+                  mach_port_t dest, mach_msg_timeout_t timeout_ms)
+{
+  mach_msg_return_t mr;
+
+  m->msg_hdr.msgh_bits = MACH_MSGH_BITS (MACH_MSG_TYPE_COPY_SEND, 0);
+  m->msg_hdr.msgh_remote_port = dest;
+  mr = mach_msg ((mach_msg_header_t *) m, MACH_SEND_MSG | MACH_SEND_TIMEOUT,
+                 m->msg_hdr.msgh_size, timeout_ms, MACH_PORT_NULL, 0,
+                 MACH_PORT_NULL);
+  m->msg_hdr.msgh_bits = 0;
+  m->msg_hdr.msgh_remote_port = MACH_PORT_NULL;
+  if (mr == MACH_MSG_SUCCESS)
+    {
+      h->dev->stats.rx_delivered++;
+      return 1;
+    }
+  if ((mr & ~MACH_MSG_MASK) == MACH_SEND_TIMED_OUT)
+    mach_port_deallocate (mach_task_self (), dest);
+  if (vnet_verbose)
+    fprintf (stderr, "virtio-net: NET_RCV_MSG send failed: 0x%x\n", mr);
+  h->dev->stats.rx_delivery_fail++;
+  return 0;
+}
+
+/* Enqueue FRAME for DEST in the handle spool.  Returns 1 if spooled.
+   The caller holds h->lock (the RX thread also serializes the drain,
+   so FIFO order per dest is preserved). */
+static int
+vnet_rx_spool_push (struct vnet_hurd *h, mach_port_t dest,
+                    const char *frame, size_t frame_len)
+{
+  struct vnet_rx_spool_entry *e;
+
+  if (frame_len > VNET_RX_SPOOL_FRAME_MAX
+      || h->spool_count >= VNET_RX_SPOOL_MAX)
+    return 0;
+  e = &h->spool[h->spool_tail];
+  e->dest = dest;
+  e->len = frame_len;
+  memcpy (e->frame, frame, frame_len);
+  h->spool_tail = (h->spool_tail + 1) % VNET_RX_SPOOL_MAX;
+  h->spool_count++;
+  return 1;
+}
+
+/* Drain spooled frames FIFO with zero-timeout sends, stopping at the
+   first still-blocked entry (order must be kept).  The caller holds
+   h->lock.  Delivered counts accumulate into the caller's tally;
+   entries that deliver were already counted as failures when first
+   attempted, so the deliveries here are pure spool successes. */
+static void
+vnet_rx_spool_drain (struct vnet_hurd *h, int *delivered)
+{
+  struct net_rcv_msg m;
+
+  while (h->spool_count > 0)
+    {
+      struct vnet_rx_spool_entry *e = &h->spool[h->spool_head];
+      mach_port_t dest = e->dest;
+
+      vnet_build_rcv_msg (&m, (const char *) e->frame, e->len);
+      if (!vnet_rx_try_send (h, &m, dest, 0))
+        break;
+      h->spool_head = (h->spool_head + 1) % VNET_RX_SPOOL_MAX;
+      h->spool_count--;
+      (*delivered)++;
+    }
+}
+
 /* Deliver to one open handle: evaluate every registered filter and send
    the frame to each accepting receive port.  The send is COPY_SEND with
    a short blocking timeout (VNET_RX_SEND_TIMEOUT_MS): queue pressure
    backpressures the RX thread briefly instead of dropping the frame,
-   which otherwise collapses bulk streams into retransmit timeouts,
-   and a failed send deallocates the unconsumed copy.  Delivered and
-   failed send counts accumulate into the caller's tallies.  */
+   which otherwise collapses bulk streams into retransmit timeouts.
+   An unsent frame is spooled (bounded, see VNET_RX_SPOOL_MAX) and
+   retried before the next frame instead of being dropped outright,
+   since each drop costs the sender an RTO-scale stall.  Delivered
+   and failed send counts accumulate into the caller's tallies.  */
 static void
 vnet_hurd_rx_one (struct vnet_hurd *h, const char *frame, size_t frame_len,
                   struct net_rcv_msg *template, int *template_built,
@@ -399,12 +485,13 @@ vnet_hurd_rx_one (struct vnet_hurd *h, const char *frame, size_t frame_len,
 
   if_port_list = &h->filters.if_rcv_port_list;
   pthread_mutex_lock (&h->lock);
+  /* Older undelivered frames go first (FIFO per handle). */
+  vnet_rx_spool_drain (h, delivered);
   FILTER_ITERATE (if_port_list, infp, nextfp, &infp->input)
     {
       mach_port_t dest;
       net_hash_entry_t entp, *hash_headp;
       int ret_count;
-      mach_msg_return_t mr;
 
       entp = (net_hash_entry_t) 0;
       /* Evaluate the filter against the frame views first, so the (costly)
@@ -435,36 +522,26 @@ vnet_hurd_rx_one (struct vnet_hurd *h, const char *frame, size_t frame_len,
         }
 
       dest = entp ? entp->rcv_port : infp->rcv_port;
-      m->msg_hdr.msgh_bits = MACH_MSGH_BITS (MACH_MSG_TYPE_COPY_SEND, 0);
-      m->msg_hdr.msgh_remote_port = dest;
-      mr = mach_msg ((mach_msg_header_t *) m,
-                     MACH_SEND_MSG | MACH_SEND_TIMEOUT,
-                     m->msg_hdr.msgh_size, VNET_RX_SEND_TIMEOUT_MS,
-                     MACH_PORT_NULL, 0, MACH_PORT_NULL);
-      if (mr == MACH_MSG_SUCCESS)
+      /* FIFO: while older frames for this handle are still spooled,
+         a direct send would overtake them at the receiver.  Queue
+         behind them instead; the drain at the next frame retries
+         in order.  Only a full spool (or oversize frame) drops. */
+      if (h->spool_count > 0)
         {
-          h->dev->stats.rx_delivered++;
+          if (!vnet_rx_spool_push (h, dest, frame, frame_len))
+            (*failed)++;
+        }
+      else if (vnet_rx_try_send (h, m, dest, VNET_RX_SEND_TIMEOUT_MS))
+        {
           (*delivered)++;
         }
       else
         {
-          /* A send that times out on a full queue hands the message
-             back, and with it one more reference to the destination,
-             which is released here.  A send that the kernel refuses
-             before it takes the message (the destination is a dead
-             name) hands nothing back: the one reference left is the
-             filter's own, and the dead-name handler releases it.  */
-          if ((mr & ~MACH_MSG_MASK) == MACH_SEND_TIMED_OUT)
-            mach_port_deallocate (mach_task_self (),
-                                  m->msg_hdr.msgh_remote_port);
-          if (vnet_verbose)
-            fprintf (stderr, "virtio-net: NET_RCV_MSG send failed: 0x%x\n",
-                     mr);
-          h->dev->stats.rx_delivery_fail++;
-          (*failed)++;
+          /* Spool for retry on the next frame instead of dropping:
+             a drop here costs the sender an RTO-scale stall. */
+          if (!vnet_rx_spool_push (h, dest, frame, frame_len))
+            (*failed)++;
         }
-      m->msg_hdr.msgh_bits = 0;
-      m->msg_hdr.msgh_remote_port = MACH_PORT_NULL;
     }
   FILTER_ITERATE_END
   pthread_mutex_unlock (&h->lock);

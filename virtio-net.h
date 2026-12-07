@@ -151,7 +151,9 @@ struct vnet_stats {
   uint64_t rx_packets, rx_bytes;
   uint64_t rx_bad;          /* malformed/oversize/unknown-completion drops */
   uint64_t rx_delivered;    /* NET_RCV_MSG sends accepted by the kernel */
-  uint64_t rx_delivery_fail; /* send timeout/queue-full/mismatch drops */
+  uint64_t rx_delivery_fail; /* failed send attempts: timeouts later
+                                spooled-delivered included; true drops
+                                are only the spool-full remainder */
   uint64_t tx_packets, tx_bytes;
   uint64_t tx_errors;
   uint64_t bad_completions; /* cross-thread: updated with atomic adds */
@@ -213,6 +215,19 @@ struct vnet_dev {
   struct vnet_stats stats;
 };
 
+/* RX spool bound: frames that timed out against a full receiver
+   queue are retried from here instead of dropped (a drop costs the
+   sender an RTO-scale stall; see virtio-net-hurd.c). 256 frames at
+   MTU is ~256 KiB per handle worst case. */
+#define VNET_RX_SPOOL_MAX 256
+#define VNET_RX_SPOOL_FRAME_MAX 2048
+
+struct vnet_rx_spool_entry {
+  mach_port_t dest;
+  uint16_t len;
+  uint8_t frame[VNET_RX_SPOOL_FRAME_MAX];
+};
+
 /* The Mach device semantics layer: the MVP subset (open/close,
    device_write TX, NET_STATUS/NET_ADDRESS/NET_FLAGS, BPF filter install and
    evaluation, NET_RCV_MSG delivery), without the MIG demux/port publication
@@ -228,12 +243,22 @@ struct vnet_hurd {
   if_filter_list_t filters;
   pthread_mutex_t lock;
 
+  /* Undelivered frames awaiting receiver-queue space (guarded by
+     lock; drained FIFO before each new frame so order is kept). */
+  struct vnet_rx_spool_entry spool[VNET_RX_SPOOL_MAX];
+  unsigned spool_head, spool_tail, spool_count;
+
   struct vnet_hurd *next;  /* registry of open handles, see rx_all */
 };
 
 /* virtio-net.c */
 extern int vnet_verbose;
 extern int vnet_tx_sync;
+
+/* Live counter readout gate, set by --stats: when set, the RX loop
+   periodically dumps struct vnet_stats to /tmp/vnet-stats.  Counting
+   is unconditional; this only gates the readout.  Off by default.  */
+extern int vnet_stats_dump;
 
 /* Used-notification policy, set by --event-idx: when set, the driver
    accepts the split-ring EVENT_IDX feature.  The RX loop then runs in
