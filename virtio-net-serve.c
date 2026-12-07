@@ -138,6 +138,19 @@ static const struct virtio_serve_ops vnet_serve_ops =
   .handle_close = vnet_handle_close,
   .quiesce = (void (*) (void *)) vnet_dev_quiesce,
   .dead_name = vnet_serve_dead_name,
+  /* Multithread manager: safe per lock audit (2026-12-06).
+     device_write serializes on tx_lock (submit+slot wait) and
+     txpool.lock/q->lock ordering is fixed (pool -> queue). Filter
+     walks serialize per handle on h->lock and the handle registry on
+     vnet_handles_lock (order: registry -> h->lock, RX thread's timed
+     send included). get_status/open are lock-free reads of immutable
+     post-init fields. Known benign races: h->opened/mode close-vs-write
+     (dev pointer outlives handles) and stats increments across handles.
+     Win is robustness, not throughput: set_filter/get_status/open no
+     longer queue behind a TX-slot wait inside device_write. Note
+     pfinet writes from its single TX thread (async queue upstream),
+     so this does not pipeline submits beyond tx_lock. */
+  .multithread = 1,
 };
 
 /* --- device interface ------------------------------------------------  */
