@@ -269,7 +269,7 @@ vblk_stop_device (void)
 error_t
 vblk_status (const char *override)
 {
-  struct virtio_pci_dev v;
+  struct virtio_pci_dev v = { 0 };
   uint32_t offered, lo, hi;
   uint64_t capacity;
   error_t err;
@@ -279,6 +279,9 @@ vblk_status (const char *override)
   err = virtio_pci_probe (&v, override);
   if (err)
     return err;
+  /* A running driver may have enabled MSI-X, shifting the config
+     base; sync the mirror from the device before reading config.  */
+  virtio_pci_msix_sync_observer (&v);
 
   offered = virtio_pci_read_host_features (&v);
   lo = virtio_pci_read_config (&v, VBLK_CFG_CAPACITY);

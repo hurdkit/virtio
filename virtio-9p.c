@@ -369,11 +369,15 @@ v9p_read_tag (struct virtio_pci_dev *v, char *tag, size_t cap,
   uint16_t len;
   unsigned int i;
 
-  len = virtio_pci_inw (v, VIRTIO_PCI_CONFIG);
+  /* The tag is read before MSI-X can be enabled by a driver, but go
+     through the offset helper anyway: the config base is a transport
+     property, and a future caller that reads after install must not
+     silently read the vector registers.  */
+  len = virtio_pci_inw (v, virtio_pci_config_off (v));
   if (len == 0 || len > V9P_MAX_TAG_LEN || cap < (size_t) len + 1)
     return EIO;
   for (i = 0; i < len; i++)
-    tag[i] = virtio_pci_inb (v, VIRTIO_PCI_CONFIG + 2 + i);
+    tag[i] = virtio_pci_inb (v, virtio_pci_config_off (v) + 2 + i);
   tag[len] = '\0';
   if (len_out)
     *len_out = len;
@@ -406,8 +410,11 @@ v9p_release_device (void)
 static void
 v9p_signal_handler (int sig)
 {
-  if (v9p_claimed)
-    virtio_pci_quiesce (&v9p_pci);
+  /* Quiesce before _exit drops the kernel MSI vector (the exit-time
+     port reap releases it): the device must be silenced first or it can
+     deliver to the freed vector.  v9p_release_device checks v9p_claimed
+     and clears it, so reuse it instead of duplicating the quiesce. */
+  v9p_release_device ();
   _exit (128 + sig);
 }
 
@@ -465,6 +472,10 @@ v9p_check_claimable (void)
 
   v9p_slot_name (&v9p_pci, slot, sizeof slot);
 
+  /* A previous driver may have died with MSI-X enabled (QEMU keeps the
+     PCI enable across the status reset); sync the config base before
+     reading the tag or the read lands on the vector registers. */
+  virtio_pci_msix_sync_observer (&v9p_pci);
   if (v9p_read_tag (&v9p_pci, tag, sizeof tag, NULL) != 0)
     {
       fprintf (stderr, "virtio-9p: cannot read the mount tag of %s\n", slot);

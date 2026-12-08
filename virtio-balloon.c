@@ -98,7 +98,7 @@ vballoon_start_device (const char *override)
 static error_t
 vballoon_status (const char *override)
 {
-  struct virtio_pci_dev v;
+  struct virtio_pci_dev v = { 0 };
   uint32_t target, actual;
   error_t err;
 
@@ -107,6 +107,9 @@ vballoon_status (const char *override)
   err = virtio_pci_probe (&v, override);
   if (err)
     return err;
+  /* A running driver may have enabled MSI-X, shifting the config
+     base; sync the mirror from the device before reading config.  */
+  virtio_pci_msix_sync_observer (&v);
   target = virtio_pci_read_config (&v, VBALLOON_CFG_NUM_PAGES);
   actual = virtio_pci_read_config (&v, VBALLOON_CFG_ACTUAL);
   printf ("target=%u pages (%u KiB), actual=%u pages (%u KiB)\n",
