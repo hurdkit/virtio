@@ -97,6 +97,11 @@ struct virtio_irq {
   /* Bumped on every config-change interrupt; a waiter compares it against
      the value it last saw.  */
   uint32_t config_seq;
+  /* 1 when this install delivered through MSI-X entry 0, 0 for INTx.
+     The handler's ISR gate depends on it: an MSI-X notification is
+     already proof this device raised it (no shared line to arbitrate),
+     and QEMU may deliver one with the ISR reading zero.  */
+  int msix;
 };
 
 /* Contiguous, page-granular DMA memory; the physical address returned is
@@ -189,9 +194,13 @@ error_t virtio_queue_wait_progress (struct virtio_queue *, uint16_t token,
                                     int timeout_sec);
 
 
-/* Install/remove the INTx handler (libirqhelp).  Removal resets the device
-   first (stopping new INTx asserts and clearing the ISR), then drops the
-   handler, mirroring the NetBSD/Linux teardown order.  */
+/* Install/remove the interrupt handler (libirqhelp).  MSI-X is tried
+   first (single vector for config and all queues); any MSI-X failure
+   rolls the transport back to INTx and installs the INTx handler, so a
+   successful return always has a working delivery path.  Removal
+   quiesces the device first (which disables MSI-X when active, stopping
+   new notifications and clearing the ISR), then drops the handler,
+   mirroring the NetBSD/Linux teardown order.  */
 error_t virtio_irq_install (struct virtio_irq *, struct virtio_pci_dev *,
                             struct virtio_queue **queues, size_t nqueues);
 void virtio_irq_uninstall (struct virtio_irq *);

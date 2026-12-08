@@ -316,6 +316,31 @@ ds_device_intr_ack (vnet_port_t device, mach_port_t receive_port)
   return D_INVALID_OPERATION;
 }
 
+/* The device subsystem gained MSI alloc/release RPCs with the kernel
+   MSI-X support; this translator has no MSI-X emulation to offer, so
+   the stubs refuse like register/ack above.  Without them the MIG
+   server stubs (generated from the new device.defs) fail to link.  */
+kern_return_t
+ds_device_intr_alloc_msi (vnet_port_t device, int *vector,
+                          uint32_t *msi_addr_lo, uint32_t *msi_addr_hi,
+                          uint32_t *msi_data)
+{
+  (void) device;
+  (void) vector;
+  (void) msi_addr_lo;
+  (void) msi_addr_hi;
+  (void) msi_data;
+  return D_INVALID_OPERATION;
+}
+
+kern_return_t
+ds_device_intr_release_msi (vnet_port_t device, int vector)
+{
+  (void) device;
+  (void) vector;
+  return D_INVALID_OPERATION;
+}
+
 /* Serve forever.  Called with the device already brought up; never
    returns.  */
 void

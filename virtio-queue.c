@@ -454,12 +454,19 @@ virtio_queue_wait_progress (struct virtio_queue *q, uint16_t token,
   return 0;
 }
 
-/* Runs on irqhelp's own thread.  The ISR read is the device-level ack and
-   the ownership check in one: zero means another device on this shared
-   line asserted it and nothing must be touched.  Queue completions set bit
-   0, config changes bit 1 (QEMU writes 0x3 for the latter), so the single
-   read dispatches both causes before irqhelp performs the kernel-level
-   ack/unmask.  */
+/* Runs on irqhelp's own thread.  In INTx mode the ISR read is the
+   device-level ack and the ownership check in one: zero means another
+   device on this shared line asserted it and nothing must be touched.
+   In MSI-X mode the notification itself is proof this device raised it
+   (there is no shared line), and QEMU can deliver one whose ISR reads
+   zero, so a zero ISR must not drop the wakeup: broadcast every queue
+   whose used index moved and bump the config sequence conservatively,
+   since the ISR bits cannot tell a config change from a completion.
+   The ISR is still read in both modes -- it is the read-to-clear ack
+   that stops the device re-raising the same condition.  Queue
+   completions set bit 0, config changes bit 1 (QEMU writes 0x3 for the
+   latter), so the single read dispatches both causes before irqhelp
+   performs the kernel-level ack/unmask.  */
 static void
 virtio_irq_handler (void *ctx)
 {
@@ -467,7 +474,7 @@ virtio_irq_handler (void *ctx)
   size_t k;
   uint8_t isr = virtio_pci_read_isr (irq->pci);
 
-  if (!(isr & (VIRTIO_PCI_ISR_USED | VIRTIO_PCI_ISR_CONFIG)))
+  if (!irq->msix && !(isr & (VIRTIO_PCI_ISR_USED | VIRTIO_PCI_ISR_CONFIG)))
     return;
 
   for (k = 0; k < irq->nqueues; k++)
@@ -479,17 +486,20 @@ virtio_irq_handler (void *ctx)
       /* Narrow wakeups to queues that actually have a pending used
          completion; a spurious wakeup with nothing new just loops in the
          waiter.  Config-change interrupts do not complete queues, but
-         broadcast anyway for safety/compatibility.  */
+         broadcast anyway for safety/compatibility.  In MSI-X mode there
+         is no ISR bit to narrow with, so the used-index check is the
+         only gate, and a config change with no completion still wakes
+         no queue here but bumps the config sequence below.  */
       if (isr & VIRTIO_PCI_ISR_CONFIG)
         signal = 1;
-      else if (isr & VIRTIO_PCI_ISR_USED)
+      else
         signal = virtio_idx_acquire (q->used_idx) != q->last_used;
       if (signal)
         pthread_cond_broadcast (&q->cv);
       pthread_mutex_unlock (&q->lock);
     }
 
-  if (isr & VIRTIO_PCI_ISR_CONFIG)
+  if ((isr & VIRTIO_PCI_ISR_CONFIG) || (irq->msix && !(isr & VIRTIO_PCI_ISR_USED)))
     {
       pthread_mutex_lock (&irq->lock);
       irq->config_seq++;
@@ -498,30 +508,16 @@ virtio_irq_handler (void *ctx)
     }
 }
 
-error_t
-virtio_irq_install (struct virtio_irq *irq, struct virtio_pci_dev *v,
-                    struct virtio_queue **queues, size_t nqueues)
+/* The INTx install exactly as it was before MSI-X existed: gsi = -1
+   makes irqhelp translate bus/dev/fun through ACPI.  Kept as its own
+   step so the MSI-X path can fall back to it unchanged.  */
+static error_t
+virtio_irq_install_intx (struct virtio_irq *irq, struct virtio_pci_dev *v)
 {
   pthread_t thread;
   error_t err;
-  size_t k;
 
-  if (nqueues == 0 || nqueues > VIRTIO_IRQ_MAX_QUEUES)
-    return EINVAL;
-
-  irq->pci = v;
-  irq->nqueues = nqueues;
-  for (k = 0; k < nqueues; k++)
-    irq->queues[k] = queues[k];
-  pthread_mutex_init (&irq->lock, NULL);
-  pthread_cond_init (&irq->cv, NULL);
-  irq->config_seq = 0;
-
-  err = irqhelp_init ();
-  if (err)
-    return err;
-
-  /* gsi = -1 makes irqhelp translate bus/dev/fun through ACPI.  */
+  irq->msix = 0;
   irq->irq = irqhelp_install_interrupt_handler (-1, v->dev->bus, v->dev->dev,
                                                 v->dev->func,
                                                 virtio_irq_handler, irq);
@@ -542,13 +538,123 @@ virtio_irq_install (struct virtio_irq *irq, struct virtio_pci_dev *v,
   return 0;
 }
 
-/* Idempotent.  Order mirrors NetBSD's virtio_child_detach: reset the
-   device first (stops new INTx asserts and clears the ISR), then drop the
-   handler.  Dropping the receive right marks the kernel-side user_intr_t
-   dead; gnumach has no device_intr_unregister RPC, so intr_thread reaps
-   the entry (and unmasks the line) on its next sweep.  Doing this before
-   exit means the entry never outlives the process with unacked irqs
-   pending from our device.  */
+/* Try the single-vector MSI-X delivery path.  The kernel vector is
+   allocated and registered first (that needs no device state), the
+   transport then programs entry 0 / enables / assigns vectors, and the
+   server loop starts last so no notification can arrive before the
+   handler thread is pumping.  Any failure releases whatever was taken
+   -- the transport rolls its own state back, the helper release drops
+   the kernel vector -- and reports the error so the caller falls back
+   to INTx with the device untouched.  QUEUE_INDEXES is the q->index of
+   every installed queue for the vector registers.  */
+static error_t
+virtio_irq_install_msix (struct virtio_irq *irq, struct virtio_pci_dev *v,
+                         const uint16_t *queue_indexes, size_t nqueues)
+{
+  pthread_t thread;
+  struct irq *handler;
+  uint32_t addr_lo = 0, addr_hi = 0, data = 0;
+  error_t err;
+
+  handler = irqhelp_install_msix_handler (v->dev->bus, v->dev->dev,
+                                          v->dev->func,
+                                          virtio_irq_handler, irq,
+                                          &addr_lo, &addr_hi, &data);
+  if (!handler)
+    {
+      fprintf (stderr, "%s: irqhelp_install_msix_handler failed; "
+               "falling back to INTx\n", v->name);
+      return EIO;
+    }
+  irq->irq = handler;
+
+  err = virtio_pci_msix_enable (v, addr_lo, addr_hi, data,
+                                queue_indexes, nqueues);
+  if (err)
+    {
+      fprintf (stderr, "%s: MSI-X enable failed (%s); falling back to INTx\n",
+               v->name, strerror (err));
+      irqhelp_remove_interrupt_handler (handler);
+      irq->irq = NULL;
+      return err;
+    }
+  irq->msix = 1;
+
+  err = pthread_create (&thread, NULL, irqhelp_server_loop, irq->irq);
+  if (err)
+    {
+      virtio_pci_msix_disable (v);
+      irq->msix = 0;
+      virtio_irq_uninstall (irq);
+      return err;
+    }
+  pthread_detach (thread);
+  return 0;
+}
+
+error_t
+virtio_irq_install (struct virtio_irq *irq, struct virtio_pci_dev *v,
+                    struct virtio_queue **queues, size_t nqueues)
+{
+  uint16_t queue_indexes[VIRTIO_IRQ_MAX_QUEUES];
+  error_t err;
+  size_t k;
+  int usable;
+
+  if (nqueues == 0 || nqueues > VIRTIO_IRQ_MAX_QUEUES)
+    return EINVAL;
+
+  /* Refuse a second install on the same state: re-initializing the
+     mutex/condvar under a live server-loop thread (or leaking the
+     first handler's kernel vector) would corrupt delivery silently.
+     Callers must uninstall first.  */
+  if (irq->irq)
+    return EBUSY;
+
+  irq->pci = v;
+  irq->nqueues = nqueues;
+  for (k = 0; k < nqueues; k++)
+    {
+      irq->queues[k] = queues[k];
+      queue_indexes[k] = queues[k]->index;
+    }
+  pthread_mutex_init (&irq->lock, NULL);
+  pthread_cond_init (&irq->cv, NULL);
+  irq->config_seq = 0;
+  irq->msix = 0;
+  irq->irq = NULL;
+
+  usable = virtio_pci_msix_usable (v);
+  err = irqhelp_init ();
+  if (err)
+    return err;
+
+  /* MSI-X first when the device offers it; INTx is the fallback and is
+     only reached with the transport fully rolled back, so the config
+     base and the INTx line are exactly as before the attempt.  */
+  if (usable)
+    {
+      err = virtio_irq_install_msix (irq, v, queue_indexes, nqueues);
+      if (err == 0)
+        return 0;
+      fprintf (stderr, "%s: MSI-X unavailable (%s), using INTx\n",
+               v->name, strerror (err));
+    }
+  else
+    fprintf (stderr, "%s: no usable MSI-X capability, using INTx\n", v->name);
+
+  return virtio_irq_install_intx (irq, v);
+}
+
+/* Idempotent.  Order mirrors NetBSD's virtio_child_detach: quiesce the
+   device first (stops new INTx asserts / MSI-X notifications and clears
+   the ISR; quiesce also disables MSI-X), then drop the handler, which
+   for an MSI-X install releases the kernel vector.  Dropping the
+   receive right marks the kernel-side user_intr_t dead; gnumach has no
+   device_intr_unregister RPC, so intr_thread reaps the entry (and
+   unmasks the line) on its next sweep.  Doing this before exit means
+   the entry never outlives the process with unacked irqs pending from
+   our device.  */
 void
 virtio_irq_uninstall (struct virtio_irq *irq)
 {
@@ -556,6 +662,7 @@ virtio_irq_uninstall (struct virtio_irq *irq)
   if (!handler)
     return;
   irq->irq = NULL;
+  irq->msix = 0;
   virtio_pci_quiesce (irq->pci);
   irqhelp_remove_interrupt_handler (handler);
 }

@@ -154,7 +154,7 @@ static struct vnet_dev vnet;
 error_t
 vnet_status (const char *override)
 {
-  struct virtio_pci_dev v;
+  struct virtio_pci_dev v = { 0 };
   uint32_t offered, cfg0, cfg4;
   error_t err;
 
@@ -163,6 +163,9 @@ vnet_status (const char *override)
   err = virtio_pci_probe (&v, override);
   if (err)
     return err;
+  /* A running driver may have enabled MSI-X, shifting the config
+     base; sync the mirror from the device before reading config.  */
+  virtio_pci_msix_sync_observer (&v);
 
   offered = virtio_pci_read_host_features (&v);
   cfg0 = virtio_pci_read_config (&v, VNET_CFG_MAC);
@@ -656,6 +659,10 @@ main (int argc, char **argv)
   struct sigaction sa;
   uint32_t seq = 0;
 
+  /* Translator stderr redirected to a file is fully buffered; without
+     this a dying translator's last diagnostics never reach disk.  */
+  setvbuf (stderr, NULL, _IOLBF, 0);
+  setvbuf (stdout, NULL, _IOLBF, 0);
   argp_parse (&argp, argc, argv, 0, 0, 0);
 
   if (opt_traffic && !opt_selftest)

@@ -29,8 +29,13 @@ the driver must not touch the PCI config ports itself), the legacy virtio
 register interface in an I/O BAR, the reset/ACK/DRIVER/feature/DRIVER_OK
 handshake, split virtqueues in physically contiguous memory
 (`vm_allocate_contiguous`, which returns the machine physical address the
-device DMAes to), and INTx interrupts driven by libirqhelp with the
-read-to-clear ISR discipline.
+device DMAes to), and interrupts driven by libirqhelp with the
+read-to-clear ISR discipline: a single MSI-X vector when the device
+offers MSI-X (config and all queues share entry 0 in v1), INTx otherwise.
+The MSI-X path needs a kernel that allocates MSI vectors
+(`device_intr_alloc_msi`), libpciaccess MSI-X capability parsing, and the
+QEMU guidance below; setting `VIRTIO_FORCE_INTX=1` forces the INTx
+fallback for regression testing.
 
 ```
 QEMU host
@@ -55,6 +60,24 @@ The guest must run the pci-arbiter translator, the devices must present the
 legacy virtio PCI interface (the QEMU default on i440fx), and the balloon
 daemon needs the privileges behind `get_privileged_ports` (it runs
 `vm_allocate_contiguous` for its page pool), i.e. it runs as root.
+
+### QEMU and MSI-X
+
+The drivers keep the legacy I/O BAR (`disable-legacy=off` on the pc
+machine), and QEMU exposes MSI-X on legacy virtio-pci devices (the
+MSI-X capability is present whenever the device has vectors; there is
+no `msix=on`/`msix=off` device property on virtio-pci in current QEMU
+— passing one is an error). No special machine options are needed:
+the validated configuration is the default `-enable-kvm -cpu host`
+with the in-kernel irqchip, where QEMU's irqfd fast path still
+delivers the programmed LAPIC message to the guest. To exercise the
+INTx fallback instead, set `VIRTIO_FORCE_INTX=1` in the driver's
+environment (daemon/selftest modes; passive translators do not
+inherit a settable environment through the translator record).
+
+On a modern machine type (`-machine q35` with `disable-legacy=on`) the
+device is modern-only (MMIO transport, no legacy I/O BAR) and these
+drivers do not bind at all; the legacy pc machine is required.
 
 ## Building
 
@@ -195,9 +218,11 @@ the reported `actual`, and bring-up/teardown diagnostics.
 ## Balloon protocol notes
 
 MVP scope is the classic inflate/deflate pair only: legacy PCI transport,
-no stats/free-page-hint/reporting/poison features, no deflate-on-OOM, no
-MSI-X. The only accepted feature is `VIRTIO_BALLOON_F_MUST_TELL_HOST`,
-accepted when offered; the deflate path enforces its ordering regardless.
+no stats/free-page-hint/reporting/poison features, no deflate-on-OOM.
+The only accepted feature is `VIRTIO_BALLOON_F_MUST_TELL_HOST`, accepted
+when offered; the deflate path enforces its ordering regardless.
+Interrupts use the shared single-vector MSI-X path when the device
+offers it (see "QEMU and MSI-X" above), INTx otherwise.
 
 Both queues carry driver-written, device-readable arrays of little-endian
 32-bit PFNs (4 KiB units) as single output descriptors. The accounting rule
@@ -402,6 +427,56 @@ from rump into the Hurd, an unproven virtio-over-rump interrupt path, and a
 whole NetBSD kernel personality per translator instance, all to feed the same
 9pfs front end the Hurd already has. A native userspace driver costs less than
 that bridge, so vio9p.c is kept as a design reference, not a dependency.
+
+## Interrupts: MSI-X and INTx
+
+All four drivers share `virtio_irq_install` (`virtio-queue.c`), which
+tries MSI-X first and falls back to the original INTx install on any
+failure:
+
+1. libirqhelp allocates a kernel MSI vector and registers it for
+   `DEVICE_INTR_NOTIFY` delivery (`irqhelp_install_msix_handler`),
+   returning the LAPIC message (address + data) the kernel composed.
+2. The transport (`virtio_pci_msix_enable` in `virtio-pci.c`) maps MSI-X
+   table entry 0 through libpciaccess, programs addr/data masked, then
+   unmasks — and sets the PCI MSI-X enable (clearing the function mask)
+   **before** writing the virtio vector registers. The ordering is
+   load-bearing: QEMU dispatches BAR0 offsets 20/22 as
+   `VIRTIO_MSI_CONFIG_VECTOR`/`VIRTIO_MSI_QUEUE_VECTOR` only while its
+   own `msix_enabled` is set; written earlier they land in device
+   config space and the vectors stay `VIRTIO_MSI_NO_VECTOR`.
+3. Config and every queue vector are assigned entry 0 (single-vector
+   v1). Enabling MSI-X shifts the device config base from 0x14 to 0x18;
+   every config access goes through `virtio_pci_config_off()` /
+   `virtio_pci_read_config` / `virtio_pci_write_config`, so both modes
+   stay correct. Readbacks of the vector registers verify the writes
+   took (QEMU stores `NO_VECTOR` back for an out-of-range assignment).
+4. The libirqhelp server loop starts last, so no notification can
+   arrive before the handler thread is pumping.
+
+Any failure at any step rolls the transport back (vectors to
+`NO_VECTOR`, function mask + disable, entry masked, mapping dropped,
+kernel vector released) and the INTx handler is installed instead — a
+successful `virtio_irq_install` always has a working delivery path.
+`VIRTIO_FORCE_INTX=1` skips the MSI-X attempt entirely (INTx regression
+switch). Uninstall quiesces the device first, which disables MSI-X and
+stops new notifications, then drops the handler (releasing the kernel
+vector).
+
+Handler differences by mode: in INTx mode the read-to-clear ISR is the
+ownership check on a shared line (zero means another device asserted
+it). In MSI-X mode the notification itself proves this device raised
+it, and QEMU can deliver one whose ISR reads zero, so a zero ISR no
+longer drops the wakeup: queues wake on used-index movement and the
+config sequence bumps conservatively (waiters always re-check state, so
+a spurious bump costs one loop iteration).
+
+Known limits of v1: one vector for all queues and config (per-queue
+vectors need no kernel ABI change but are not implemented); the kernel
+message always targets CPU 0's LAPIC, so SMP balancing is not handled;
+a dying driver cannot mask its table entry from the kernel side — only
+stop dispatching locally — so teardown always disables MSI-X from the
+driver before dropping the handler.
 
 ## Contributing
 
