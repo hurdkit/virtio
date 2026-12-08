@@ -10,6 +10,7 @@
 #include <errno.h>
 #include <pciaccess.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/io.h>
 #include <unistd.h>
@@ -19,6 +20,16 @@
 #define PCI_REG_COMMAND 0x04
 #define PCI_COMMAND_IO 0x1
 #define PCI_COMMAND_MASTER 0x4
+
+/* MSI-X capability Message Control, cap-relative offset 2.  The table
+   size field (bits 10:0, vectors-1) is read-only here.  */
+#define PCI_MSIX_FLAGS_REL_OFFSET 2
+#define PCI_MSIX_FLAGS_MASKALL 0x4000
+#define PCI_MSIX_FLAGS_ENABLE 0x8000
+/* One table entry: message addr lo/hi, message data, vector control
+   (bit 0 = masked).  Size 16 bytes per the MSI-X capability layout.  */
+#define PCI_MSIX_ENTRY_SIZE 16
+#define PCI_MSIX_ENTRY_MASKED 1u
 
 /* glibc's outb/inb take (value, port); the off parameter is ours.  */
 void
@@ -114,6 +125,24 @@ virtio_pci_probe_scan (struct virtio_pci_dev *v, const char *override,
   struct pci_device *dev;
   error_t err = 0;
   int scanned = 0, virtio = 0;
+
+  /* Drivers keep this struct in static storage (zero-initialized) or on
+     the stack (--status paths, only name/device_id set), and
+     multi-disk drivers re-probe the same struct per device.  Clear the
+     MSI-X mirror unconditionally so a stack struct's garbage or a
+     previous device's stale state can never leak into config-offset
+     computation or the next enable.  The still-mapped check is gated
+     on probed: only a struct that completed a probe can legitimately
+     hold a mapping, whereas an uninitialized stack slot may contain
+     any bit pattern in msix_table.  */
+  if (v->probed && v->msix_table)
+    return EBUSY;
+  v->msix_enabled = 0;
+  v->msix_info = NULL;
+  v->msix_table = NULL;
+  v->msix_table_size = 0;
+  v->msix_nqueues = 0;
+  v->probed = 0;
 
   /* The library does not initialize itself implicitly: the pci-arbiter
      process calls this in its own startup, and every other client of it
@@ -269,6 +298,14 @@ virtio_pci_reset (struct virtio_pci_dev *v)
      struct whose probe may have failed before any register was valid.  */
   if (!v->probed)
     return;
+  /* QEMU's status-zero reset (virtio_pci_reset) drops the device's
+     vectors but does NOT clear the PCI MSI-X enable or table; that only
+     happens on a full device (system) reset.  So disable MSI-X
+     explicitly first, which also stops new notifications, and only then
+     reset the device.  msix_enabled is cleared by the disable, so the
+     config base each side uses agrees again.  */
+  if (v->msix_enabled)
+    virtio_pci_msix_disable (v);
   virtio_pci_outb (v, VIRTIO_PCI_STATUS, 0);
   usleep (10 * 1000);
 }
@@ -306,6 +343,10 @@ virtio_pci_quiesce (struct virtio_pci_dev *v)
 {
   if (!v->probed)
     return;
+  /* Same ordering as virtio_pci_reset: silence MSI-X before the reset
+     write, or a notification into a half-torn-down table is possible.  */
+  if (v->msix_enabled)
+    virtio_pci_msix_disable (v);
   virtio_pci_outb (v, VIRTIO_PCI_STATUS, 0);
   usleep (10 * 1000);
 }
@@ -345,13 +386,13 @@ virtio_pci_read_status (struct virtio_pci_dev *v)
 uint32_t
 virtio_pci_read_config (struct virtio_pci_dev *v, int off)
 {
-  return virtio_pci_inl (v, VIRTIO_PCI_CONFIG + off);
+  return virtio_pci_inl (v, virtio_pci_config_off (v) + off);
 }
 
 void
 virtio_pci_write_config (struct virtio_pci_dev *v, int off, uint32_t val)
 {
-  virtio_pci_outl (v, VIRTIO_PCI_CONFIG + off, val);
+  virtio_pci_outl (v, virtio_pci_config_off (v) + off, val);
 }
 
 uint16_t
@@ -364,4 +405,288 @@ uint32_t
 virtio_pci_read_queue_pfn (struct virtio_pci_dev *v)
 {
   return virtio_pci_inl (v, VIRTIO_PCI_QUEUE_PFN);
+}
+
+/* The --device slot strings the drivers print name the device; the
+   capability itself is library state filled at pci_device_probe time
+   (best-effort) and re-queried here.  A NULL answer means no MSI-X
+   capability was parsed: INTx only, never an error.  */
+static const struct pci_msix_info *
+virtio_pci_msix_cap (struct virtio_pci_dev *v)
+{
+  if (!v->dev)
+    return NULL;
+  return pci_device_get_msix_info (v->dev);
+}
+
+int
+virtio_pci_msix_usable (struct virtio_pci_dev *v)
+{
+  const struct pci_msix_info *msix;
+  const char *force_intx;
+
+  /* Regression switch: VIRTIO_FORCE_INTX=1 keeps the old path testable
+     now that MSI-X is the default. */
+  force_intx = getenv ("VIRTIO_FORCE_INTX");
+  if (force_intx && force_intx[0] && force_intx[0] != '0')
+    return 0;
+
+  msix = virtio_pci_msix_cap (v);
+  if (!msix)
+    return 0;
+  if (msix->table_bir >= 6 || msix->table_size < 1)
+    return 0;
+  if (v->dev->regions[msix->table_bir].is_IO)
+    return 0;
+  if (msix->table_offset + PCI_MSIX_ENTRY_SIZE
+      > v->dev->regions[msix->table_bir].size)
+    return 0;
+  /* The Hurd backend maps via vm_map with the table offset as the
+     object offset; vm_map requires page alignment.  QEMU places the
+     table at BAR+0, but reject a misaligned table here (falling back
+     to INTx) instead of failing the map at enable time or, worse,
+     programming the wrong entry.  */
+  if ((msix->table_offset & 0xfff) != 0)
+    return 0;
+  return 1;
+}
+
+void
+virtio_pci_msix_sync_observer (struct virtio_pci_dev *v)
+{
+  const struct pci_msix_info *msix = virtio_pci_msix_cap (v);
+  uint16_t flags;
+
+  v->msix_enabled = 0;
+  if (!msix)
+    return;
+  if (pci_device_cfg_read_u16 (v->dev, &flags,
+                               msix->config_offset
+                               + PCI_MSIX_FLAGS_REL_OFFSET) == 0
+      && (flags & PCI_MSIX_FLAGS_ENABLE))
+    v->msix_enabled = 1;
+}
+
+/* Map the single MSI-X table entry this driver programs (entry 0).
+   The mapping is kept for the enabled lifetime and dropped by disable.
+   usable() has already rejected a non-page-aligned table offset, and
+   QEMU places the table at BAR+0, so the 16-byte range sits at the
+   start of a mapped page.  */
+static error_t
+virtio_pci_msix_map_table (struct virtio_pci_dev *v)
+{
+  const struct pci_msix_info *msix = v->msix_info;
+  pciaddr_t base;
+  void *table = NULL;
+  error_t err;
+
+  if (v->msix_table)
+    return 0;
+  base = v->dev->regions[msix->table_bir].base_addr + msix->table_offset;
+  err = pci_device_map_range (v->dev, base, PCI_MSIX_ENTRY_SIZE,
+                              PCI_DEV_MAP_FLAG_WRITABLE, &table);
+  if (err || !table)
+    {
+      fprintf (stderr, "%s: cannot map MSI-X table (BAR%u base 0x%llx): %s\n",
+               v->name, msix->table_bir, (unsigned long long) base,
+               strerror (err ? err : EIO));
+      return err ? err : EIO;
+    }
+  v->msix_table = table;
+  v->msix_table_size = PCI_MSIX_ENTRY_SIZE;
+  return 0;
+}
+
+static void
+virtio_pci_msix_unmap_table (struct virtio_pci_dev *v)
+{
+  if (!v->msix_table)
+    return;
+  pci_device_unmap_range (v->dev, (void *) v->msix_table,
+                          v->msix_table_size);
+  v->msix_table = NULL;
+  v->msix_table_size = 0;
+}
+
+error_t
+virtio_pci_msix_enable (struct virtio_pci_dev *v, uint32_t addr_lo,
+                        uint32_t addr_hi, uint32_t data,
+                        const uint16_t *queues, size_t nqueues)
+{
+  const struct pci_msix_info *msix;
+  volatile uint32_t *entry;
+  uint16_t flags;
+  size_t i;
+  error_t err;
+
+  if (v->msix_enabled)
+    return EBUSY;
+  /* The recorded-queue array bounds what disable can clear; programming
+     vectors beyond it would leave stale assignments behind.  The
+     install path already bounds nqueues to VIRTIO_IRQ_MAX_QUEUES (the
+     same 8), so this only fires on a direct transport caller.  */
+  if (nqueues > 8)
+    return EINVAL;
+  msix = virtio_pci_msix_cap (v);
+  if (!msix)
+    return ENODEV;
+  v->msix_info = msix;
+
+  err = virtio_pci_msix_map_table (v);
+  if (err)
+    return err;
+
+  /* Read the flags once: the enable write below must preserve the
+     table-size field, and the disable path needs the same base.  */
+  err = pci_device_cfg_read_u16 (v->dev, &flags,
+                                 msix->config_offset
+                                 + PCI_MSIX_FLAGS_REL_OFFSET);
+  if (err)
+    {
+      virtio_pci_msix_unmap_table (v);
+      return err;
+    }
+
+  /* Program entry 0 masked, then unmask: address/data must be stable
+     before the device can raise the vector.  Writes go through the
+     volatile table pointer so they reach MMIO in order on x86.  */
+  entry = v->msix_table;
+  entry[3] = PCI_MSIX_ENTRY_MASKED;
+  entry[0] = addr_lo;
+  entry[1] = addr_hi;
+  entry[2] = data;
+  __sync_synchronize ();
+  entry[3] = 0;
+
+  /* Enable MSI-X and clear the function mask BEFORE writing any virtio
+     vector register: QEMU dispatches BAR0 offsets 20/22 as the vector
+     registers only while its msix_enabled is set; earlier writes land
+     in device config space and the vectors stay NO_VECTOR.  The mirror
+     flag flips first so every config access from here on uses the
+     shifted base.  */
+  flags = (uint16_t) ((flags & ~PCI_MSIX_FLAGS_MASKALL)
+                      | PCI_MSIX_FLAGS_ENABLE);
+  err = pci_device_cfg_write_u16 (v->dev, flags,
+                                  msix->config_offset
+                                  + PCI_MSIX_FLAGS_REL_OFFSET);
+  if (err)
+    {
+      entry[3] = PCI_MSIX_ENTRY_MASKED;
+      virtio_pci_msix_unmap_table (v);
+      return err;
+    }
+  v->msix_enabled = 1;
+  /* Record the assigned queues before programming any vector: if a
+     readback below fails, the rollback disable must be able to clear
+     exactly the vectors this enable touched, including clearing a
+     queue whose write already landed before the failing one.  The
+     caller's bound is VIRTIO_IRQ_MAX_QUEUES (8), matching the array.  */
+  v->msix_nqueues = nqueues;
+  for (i = 0; i < v->msix_nqueues; i++)
+    v->msix_queues[i] = queues[i];
+
+  /* Config vector and every queue vector to entry 0 (single-vector v1).
+     A queue not raised here keeps NO_VECTOR and simply never notifies;
+     the drivers raise every queue they install.  */
+  virtio_pci_outw (v, VIRTIO_MSI_CONFIG_VECTOR, 0);
+  for (i = 0; i < nqueues; i++)
+    {
+      virtio_pci_outw (v, VIRTIO_PCI_QUEUE_SEL, queues[i]);
+      virtio_pci_outw (v, VIRTIO_MSI_QUEUE_VECTOR, 0);
+    }
+
+  /* Readback proves the writes took: QEMU stores NO_VECTOR back for an
+     out-of-range assignment, and a vector that never landed would mean
+     silent loss of every completion notification.  On mismatch fall
+     back: the disable below clears the vectors, masks the function,
+     and restores the INTx-capable config base.  */
+  if (virtio_pci_inw (v, VIRTIO_MSI_CONFIG_VECTOR) != 0)
+    {
+      fprintf (stderr, "%s: MSI-X config vector readback is %u, not 0; "
+               "falling back to INTx\n",
+               v->name, virtio_pci_inw (v, VIRTIO_MSI_CONFIG_VECTOR));
+      virtio_pci_msix_disable (v);
+      return EIO;
+    }
+  for (i = 0; i < nqueues; i++)
+    {
+      virtio_pci_outw (v, VIRTIO_PCI_QUEUE_SEL, queues[i]);
+      if (virtio_pci_inw (v, VIRTIO_MSI_QUEUE_VECTOR) != 0)
+        {
+          fprintf (stderr, "%s: MSI-X queue %u vector readback is not 0; "
+                   "falling back to INTx\n",
+                   v->name, queues[i]);
+          virtio_pci_msix_disable (v);
+          return EIO;
+        }
+    }
+
+  fprintf (stderr, "%s: MSI-X active (cap 0x%x, entry 0, addr 0x%08x data 0x%08x)\n",
+           v->name, msix->config_offset, addr_lo, data);
+  return 0;
+}
+
+void
+virtio_pci_msix_disable (struct virtio_pci_dev *v)
+{
+  const struct pci_msix_info *msix = v->msix_info;
+  uint16_t flags;
+
+  if (!v->msix_enabled)
+    return;
+
+  /* Vectors to NO_VECTOR first (still at the MSI-X offsets), then the
+     function mask + disable: with MSI-X disabled QEMU falls back to
+     delivering on the INTx line, which is exactly the state the INTx
+     install below expects.  The table entry is masked last, while the
+     mapping still exists.  Queue vectors recorded at enable time are
+     cleared too, so a disable without a following device reset (the
+     install-failure rollback) leaves no stale vectors behind.  */
+  virtio_pci_outw (v, VIRTIO_MSI_CONFIG_VECTOR, VIRTIO_MSI_NO_VECTOR);
+  {
+    size_t i;
+
+    for (i = 0; i < v->msix_nqueues; i++)
+      {
+        virtio_pci_outw (v, VIRTIO_PCI_QUEUE_SEL, v->msix_queues[i]);
+        virtio_pci_outw (v, VIRTIO_MSI_QUEUE_VECTOR, VIRTIO_MSI_NO_VECTOR);
+      }
+  }
+  if (msix)
+    {
+      /* The flags read preserves the read-only table-size field.  If it
+         fails, still attempt the write with the mask+disable bits
+         forced over a zero base: a flags word with a clobbered size
+         field is recoverable (the size is read-only in hardware),
+         whereas skipping the write leaves QEMU delivering MSI-X to a
+         freed vector while this mirror already claims INTx -- every
+         later config access then lands 4 bytes off.  Log loudly either
+         way so a desync is diagnosable from the serial log.  */
+      error_t rerr = pci_device_cfg_read_u16 (v->dev, &flags,
+                                              msix->config_offset
+                                              + PCI_MSIX_FLAGS_REL_OFFSET);
+      error_t werr;
+
+      if (rerr)
+        {
+          fprintf (stderr, "%s: WARNING: MSI-X flags read failed (%s) "
+                   "during disable; writing mask+disable over zero base\n",
+                   v->name, strerror (rerr));
+          flags = 0;
+        }
+      flags = (uint16_t) ((flags | PCI_MSIX_FLAGS_MASKALL)
+                          & ~PCI_MSIX_FLAGS_ENABLE);
+      werr = pci_device_cfg_write_u16 (v->dev, flags,
+                                       msix->config_offset
+                                       + PCI_MSIX_FLAGS_REL_OFFSET);
+      if (werr)
+        fprintf (stderr, "%s: WARNING: MSI-X disable write failed (%s); "
+                 "device may still deliver MSI-X to a released vector\n",
+                 v->name, strerror (werr));
+    }
+  if (v->msix_table)
+    v->msix_table[3] = PCI_MSIX_ENTRY_MASKED;
+  v->msix_enabled = 0;
+  v->msix_nqueues = 0;
+  virtio_pci_msix_unmap_table (v);
 }

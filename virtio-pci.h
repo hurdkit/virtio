@@ -4,13 +4,13 @@
 /* Generic legacy virtio PCI transport for GNU/Hurd userspace drivers.
 
    This is the transport virtio-9p proved on the i440fx test machine, factored
-   device-neutral: BAR0 in I/O space, the legacy register layout (no MSI-X,
-   which would shift the config region), and INTx interrupts serviced through
-   libirqhelp.  Nothing in here knows a virtio device ID, a feature bit or a
-   queue role; those policies live in the per-device files.  PCI config space
-   is reached through libpciaccess (a pci-arbiter client), never through
-   ports 0xcf8/0xcfc, and the legacy registers with ordinary port I/O after
-   ioperm.  */
+   device-neutral: BAR0 in I/O space, the legacy register layout, and
+   interrupts serviced through libirqhelp -- one MSI-X vector when the
+   device offers MSI-X, INTx otherwise.  Nothing in here knows a virtio
+   device ID, a feature bit or a queue role; those policies live in the
+   per-device files.  PCI config space is reached through libpciaccess (a
+   pci-arbiter client), never through ports 0xcf8/0xcfc, and the legacy
+   registers with ordinary port I/O after ioperm.  */
 
 #include <errno.h>
 #include <stdint.h>
@@ -18,7 +18,13 @@
 #include <pciaccess.h>
 #include <hurd.h>
 
-/* Legacy virtio PCI register offsets within BAR0 (no MSI-X).  */
+/* Legacy virtio PCI register offsets within BAR0.  The vector registers
+   exist only while MSI-X is enabled, and enabling MSI-X inserts them
+   before the device config region: the config base is 0x14 with MSI-X
+   disabled and 0x18 with it enabled (VIRTIO_PCI_CONFIG_OFF).  Note that
+   QEMU dispatches the vector registers by its own msix_enabled state, so
+   a vector written before the enable lands in device config space; the
+   transport must enable MSI-X first.  */
 #define VIRTIO_PCI_HOST_FEATURES  0x00
 #define VIRTIO_PCI_GUEST_FEATURES 0x04
 #define VIRTIO_PCI_QUEUE_PFN      0x08
@@ -27,7 +33,14 @@
 #define VIRTIO_PCI_QUEUE_NOTIFY   0x10
 #define VIRTIO_PCI_STATUS         0x12
 #define VIRTIO_PCI_ISR            0x13
-#define VIRTIO_PCI_CONFIG         0x14
+#define VIRTIO_MSI_CONFIG_VECTOR  0x14
+#define VIRTIO_MSI_QUEUE_VECTOR   0x16
+#define VIRTIO_PCI_CONFIG_MSIX_OFF 0x18
+#define VIRTIO_PCI_CONFIG_NO_MSIX_OFF 0x14
+/* "No vector" sentinel for the MSI-X vector registers; QEMU stores it
+   back when a driver assigns an out-of-range vector, so a readback of
+   0xffff after assigning entry 0 proves the write did not take.  */
+#define VIRTIO_MSI_NO_VECTOR      0xffff
 
 /* Virtio 1.0 legacy device status bits.  */
 #define VIRTIO_S_ACKNOWLEDGE 1
@@ -60,6 +73,24 @@ struct virtio_pci_dev {
   /* Log prefix and the virtio PCI device ID to match, set by the driver.  */
   const char *name;
   uint16_t device_id;
+  /* MSI-X state, populated from the capability at probe and consumed by
+     the queue IRQ install.  msix_enabled is 1 only between a successful
+     enable and its disable (reset/quiesce, install failure, uninstall);
+     while it is 1 the device config base has shifted by 4 and INTx is
+     dead (QEMU delivers only MSI-X), so every teardown step checks it.
+     msix_table is the writable mapping of the one table entry in use;
+     msix_info is library-owned and stays valid for the device's life.  */
+  int msix_enabled;
+  const struct pci_msix_info *msix_info;
+  volatile uint32_t *msix_table;
+  pciaddr_t msix_table_size;
+  /* Queue indexes whose MSI-X vector registers were assigned entry 0 at
+     enable time (recorded so disable can clear them back to NO_VECTOR
+     instead of leaving stale vectors in the device).  8 matches
+     VIRTIO_IRQ_MAX_QUEUES in virtio-queue.h, which the transport must
+     not include (install-time dependency direction).  */
+  uint16_t msix_queues[8];
+  size_t msix_nqueues;
 };
 
 /* Legacy register access on the I/O BAR.  */
@@ -104,6 +135,16 @@ error_t virtio_pci_driver_ok (struct virtio_pci_dev *);
 void virtio_pci_quiesce (struct virtio_pci_dev *);
 uint32_t virtio_pci_read_guest_features (struct virtio_pci_dev *);
 
+/* Base offset of the device config region in BAR0 for the current MSI-X
+   state; all direct config-space access must start here, never at a
+   hard-coded 0x14.  */
+static inline int
+virtio_pci_config_off (const struct virtio_pci_dev *v)
+{
+  return v->msix_enabled ? VIRTIO_PCI_CONFIG_MSIX_OFF
+                         : VIRTIO_PCI_CONFIG_NO_MSIX_OFF;
+}
+
 /* ISR (device-level ack) and legacy config access.  The config region is
    little-endian on the wire; the host is x86_64, so inl/outl are LE.  */
 uint8_t virtio_pci_read_isr (struct virtio_pci_dev *);
@@ -112,6 +153,38 @@ uint32_t virtio_pci_read_config (struct virtio_pci_dev *, int off);
 void virtio_pci_write_config (struct virtio_pci_dev *, int off, uint32_t val);
 uint16_t virtio_pci_read_queue_num (struct virtio_pci_dev *);
 uint32_t virtio_pci_read_queue_pfn (struct virtio_pci_dev *);
+
+/* MSI-X transport.  virtio_pci_msix_enable programs table entry 0 with
+   ADDR_LO/ADDR_HI/DATA, unmasks it, sets the PCI enable (clearing the
+   function mask), and only then writes the config and per-queue vectors:
+   the vector write must come after the enable or it lands in config
+   space.  Entry 0 is the single-vector v1 assignment for all config and
+   queue notifications.  QUEUES/NQUEUES holds the virtio queue indexes
+   (q->index) whose vector registers are written.  Any failure rolls
+   back to fully INTx-capable state and returns the error; the caller
+   then installs the INTx handler.  virtio_pci_msix_disable reverses it:
+   config and queue vectors to NO_VECTOR, function mask + disable,
+   entry masked, mapping dropped.  It is a no-op when MSI-X is not
+   enabled.  */
+error_t virtio_pci_msix_enable (struct virtio_pci_dev *, uint32_t addr_lo,
+                                uint32_t addr_hi, uint32_t data,
+                                const uint16_t *queues, size_t nqueues);
+void virtio_pci_msix_disable (struct virtio_pci_dev *);
+
+/* Sync the local msix_enabled mirror (hence the config base) from the
+   device's actual PCI MSI-X enable bit.  For read-only observers such
+   as --status, which run in a different process from the owning
+   driver: if that driver enabled MSI-X the device config lives at the
+   shifted base, and reading at the INTx base returns the vector
+   registers instead of config.  Read-only; never called on the owning
+   driver's hot paths (its mirror is authoritative there).  */
+void virtio_pci_msix_sync_observer (struct virtio_pci_dev *);
+
+/* Whether MSI-X is usable at all: a capability exists with at least one
+   vector, its table BAR is memory (not I/O) with room for entry 0, and
+   VIRTIO_FORCE_INTX is not set in the environment.  The env override is
+   the INTx regression switch for testing the fallback path.  */
+int virtio_pci_msix_usable (struct virtio_pci_dev *);
 
 /* Virtio wire fields are little-endian regardless of guest native
    endianness.  The host is x86_64, but the helpers keep every wire
