@@ -49,6 +49,12 @@ OBJSNET = virtio-net.o virtio-net-dev.o virtio-net-buf.o virtio-net-hurd.o \
 # The device stubs come from the cross prefix's gnumach headers, so the
 # wire contract is exactly what the guest kernel's device.defs says.
 HURD_PREFIX ?= $(HOME)/opt/x86_64-gnu
+# Include directory for headers and MIG .defs inputs.  Defaults to the
+# prefix include dir; the hurdkit toolchain passes a per-checkout
+# overlay copy here so consumer builds never read the shared prefix
+# headers that concurrent checkouts can clobber.  HURD_PREFIX itself
+# stays the install prefix (libraries are linked from there).
+HURD_INCLUDE ?= $(HURD_PREFIX)/include
 # The pinned Hurd source tree, for the libports MIG headers and libbpf.
 # The default assumes this repo is cloned next to hurdkit, whose
 # `make fetch-3p` checks the tree out into hurdkit/3p/hurd.
@@ -61,7 +67,7 @@ MIG ?= mig
 # dedicated variable (Hurd's Makeconf rules use $(CPP) for the same
 # reason).
 MIG_CPP ?= cpp
-MIGCPPFLAGS = -I$(HURD_PREFIX)/include -imacros mig-mutate.h \
+MIGCPPFLAGS = -I$(HURD_INCLUDE) -imacros mig-mutate.h \
               -DMACH_PAYLOAD_TO_PORT=ports_payload_get_name
 MIGCOMFLAGS =
 # mig re-runs its internal cpp over the input, so unsupported switches
@@ -98,14 +104,14 @@ vnet-client: vnet-client.o
 DEFS_CPPFLAGS = $(MIGCPPFLAGS) -DDEVICE_ENABLE_DEVICE_OPEN_NEW \
                 -DHURD_SERVER=1 -DSERVERPREFIX=S_
 
-device.sdefsi: $(HURD_PREFIX)/include/device/device.defs mig-mutate.h
+device.sdefsi: $(HURD_INCLUDE)/device/device.defs mig-mutate.h
 	$(MIG_CPP) $(DEFS_CPPFLAGS) -MD -MF $@.d $< -o $@
 
 deviceServer.c device_S.h: device.sdefsi
 	$(MIG) $(MIGCOMFLAGS) -sheader device_S.h -server deviceServer.c \
 	    -user /dev/null -header /dev/null $<
 
-notify.sdefsi: $(HURD_PREFIX)/include/mach/notify.defs
+notify.sdefsi: $(HURD_INCLUDE)/mach/notify.defs
 	$(MIG_CPP) $(MIGCPPFLAGS) -DHURD_SERVER=1 -DSERVERPREFIX=S_ -MD -MF $@.d \
 	    $< -o $@
 
@@ -116,19 +122,19 @@ notifyServer.c notify_S.h: notify.sdefsi
 # The net server needs its own mutation file (different per-binary
 # imports than blk's), so its defs pass mirrors the blk one with
 # -imacros vnet-mutate.h and vnet-prefixed outputs.
-MIGCPPFLAGS_NET = -I$(HURD_PREFIX)/include -imacros vnet-mutate.h \
+MIGCPPFLAGS_NET = -I$(HURD_INCLUDE) -imacros vnet-mutate.h \
                   -DMACH_PAYLOAD_TO_PORT=ports_payload_get_name
 DEFS_CPPFLAGS_NET = $(MIGCPPFLAGS_NET) -DDEVICE_ENABLE_DEVICE_OPEN_NEW \
                     -DHURD_SERVER=1 -DSERVERPREFIX=S_
 
-vnet-device.sdefsi: $(HURD_PREFIX)/include/device/device.defs vnet-mutate.h
+vnet-device.sdefsi: $(HURD_INCLUDE)/device/device.defs vnet-mutate.h
 	$(MIG_CPP) $(DEFS_CPPFLAGS_NET) -MD -MF $@.d $< -o $@
 
 vnetDeviceServer.c vnet-device_S.h: vnet-device.sdefsi
 	$(MIG) $(MIGCOMFLAGS) -sheader vnet-device_S.h \
 	    -server vnetDeviceServer.c -user /dev/null -header /dev/null $<
 
-vnet-notify.sdefsi: $(HURD_PREFIX)/include/mach/notify.defs
+vnet-notify.sdefsi: $(HURD_INCLUDE)/mach/notify.defs
 	$(MIG_CPP) $(DEFS_CPPFLAGS_NET) -MD -MF $@.d $< -o $@
 
 vnetNotifyServer.c vnet-notify_S.h: vnet-notify.sdefsi
