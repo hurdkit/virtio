@@ -448,6 +448,11 @@ v9p_match_tag (struct virtio_pci_dev *v, void *arg)
 
   (void) arg;
 
+  /* Same observer hazard as the claim check: a previous driver may
+     have died with MSI-X enabled on this candidate, shifting the
+     config base.  Sync before reading or the tag read lands on the
+     vector registers and this device is silently skipped. */
+  virtio_pci_msix_sync_observer (v);
   if (v9p_read_tag (v, tag, sizeof tag, NULL) != 0)
     return 0;
 

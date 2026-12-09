@@ -60,6 +60,18 @@
 
 #define VIRTIO_VENDOR_REDHAT_QUMRANET 0x1af4
 
+/* Build-time interrupt policy.  The default build tries one MSI-X vector
+   and falls back to INTx.  A legacy-only build (VIRTIO_NO_MSIX=1 in the
+   virtio Makefile) never references the MSI-X capability getter or the
+   libirqhelp MSI-X helper, so it can link and run against pre-MSI-X
+   system libraries; it still recognises a device left MSI-X-enabled by
+   another process so its config reads use the shifted base.  */
+#ifdef VIRTIO_NO_MSIX
+#define VIRTIO_MSIX_ENABLED_BUILD 0
+#else
+#define VIRTIO_MSIX_ENABLED_BUILD 1
+#endif
+
 struct virtio_pci_dev {
   struct pci_device *dev;
   pciaddr_t io_base;
@@ -75,11 +87,13 @@ struct virtio_pci_dev {
   uint16_t device_id;
   /* MSI-X state, populated from the capability at probe and consumed by
      the queue IRQ install.  msix_enabled is 1 only between a successful
-     enable and its disable (reset/quiesce, install failure, uninstall);
-     while it is 1 the device config base has shifted by 4 and INTx is
-     dead (QEMU delivers only MSI-X), so every teardown step checks it.
-     msix_table is the writable mapping of the one table entry in use;
-     msix_info is library-owned and stays valid for the device's life.  */
+     enable and its disable (reset/quiesce, install failure, uninstall)
+     in an MSI-X build, or when an observer finds the device enabled by
+     another process; while it is 1 the device config base has shifted
+     by 4 and INTx is dead (QEMU delivers only MSI-X), so every teardown
+     step checks it.  The remaining fields are compiled in all builds to
+     keep the transport ABI stable, but stay zero in a legacy-only build
+     because it neither parses the capability record nor maps a table. */
   int msix_enabled;
   const struct pci_msix_info *msix_info;
   volatile uint32_t *msix_table;
@@ -183,7 +197,8 @@ void virtio_pci_msix_sync_observer (struct virtio_pci_dev *);
 /* Whether MSI-X is usable at all: a capability exists with at least one
    vector, its table BAR is memory (not I/O) with room for entry 0, and
    VIRTIO_FORCE_INTX is not set in the environment.  The env override is
-   the INTx regression switch for testing the fallback path.  */
+   the INTx regression switch for testing the fallback path.  A
+   legacy-only build always returns 0.  */
 int virtio_pci_msix_usable (struct virtio_pci_dev *);
 
 /* Virtio wire fields are little-endian regardless of guest native

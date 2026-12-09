@@ -316,10 +316,13 @@ ds_device_intr_ack (vnet_port_t device, mach_port_t receive_port)
   return D_INVALID_OPERATION;
 }
 
+#if VIRTIO_MSIX_ENABLED_BUILD
 /* The device subsystem gained MSI alloc/release RPCs with the kernel
    MSI-X support; this translator has no MSI-X emulation to offer, so
    the stubs refuse like register/ack above.  Without them the MIG
-   server stubs (generated from the new device.defs) fail to link.  */
+   server stubs (generated from the new device.defs) fail to link.  A
+   legacy-only build generates a server without these routines, so it
+   needs no stubs.  */
 kern_return_t
 ds_device_intr_alloc_msi (vnet_port_t device, int *vector,
                           uint32_t *msi_addr_lo, uint32_t *msi_addr_hi,
@@ -340,6 +343,7 @@ ds_device_intr_release_msi (vnet_port_t device, int vector)
   (void) vector;
   return D_INVALID_OPERATION;
 }
+#endif /* VIRTIO_MSIX_ENABLED_BUILD */
 
 /* Serve forever.  Called with the device already brought up; never
    returns.  */

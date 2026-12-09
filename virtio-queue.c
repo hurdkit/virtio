@@ -538,6 +538,7 @@ virtio_irq_install_intx (struct virtio_irq *irq, struct virtio_pci_dev *v)
   return 0;
 }
 
+#if VIRTIO_MSIX_ENABLED_BUILD
 /* Try the single-vector MSI-X delivery path.  The kernel vector is
    allocated and registered first (that needs no device state), the
    transport then programs entry 0 / enables / assigns vectors, and the
@@ -591,6 +592,7 @@ virtio_irq_install_msix (struct virtio_irq *irq, struct virtio_pci_dev *v,
   pthread_detach (thread);
   return 0;
 }
+#endif /* VIRTIO_MSIX_ENABLED_BUILD */
 
 error_t
 virtio_irq_install (struct virtio_irq *irq, struct virtio_pci_dev *v,
@@ -631,7 +633,10 @@ virtio_irq_install (struct virtio_irq *irq, struct virtio_pci_dev *v,
 
   /* MSI-X first when the device offers it; INTx is the fallback and is
      only reached with the transport fully rolled back, so the config
-     base and the INTx line are exactly as before the attempt.  */
+     base and the INTx line are exactly as before the attempt.  A
+     legacy-only build compiles this branch out entirely, including the
+     reference to irqhelp_install_msix_handler.  */
+#if VIRTIO_MSIX_ENABLED_BUILD
   if (usable)
     {
       err = virtio_irq_install_msix (irq, v, queue_indexes, nqueues);
@@ -642,6 +647,22 @@ virtio_irq_install (struct virtio_irq *irq, struct virtio_pci_dev *v,
     }
   else
     fprintf (stderr, "%s: no usable MSI-X capability, using INTx\n", v->name);
+#else
+  (void) usable;
+  (void) queue_indexes;
+  /* Takeover without a preceding reset: the probe-seeded mirror says a
+     predecessor left MSI-X enabled, which would leave INTx dead.
+     Disable it device-side (legacy disable needs no new symbols) so
+     the INTx handler below can actually fire.  Normal bring-up resets
+     first and never reaches this with the mirror set.  */
+  if (v->msix_enabled)
+    {
+      fprintf (stderr, "%s: device left MSI-X-enabled by a previous "
+               "driver; disabling before INTx install\n", v->name);
+      virtio_pci_msix_disable (v);
+    }
+  fprintf (stderr, "%s: legacy-only build, using INTx\n", v->name);
+#endif
 
   return virtio_irq_install_intx (irq, v);
 }

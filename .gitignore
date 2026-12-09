@@ -16,3 +16,6 @@ vnetNotifyServer.c
 vnet-notify_S.h
 virtio-net
 vnet-client
+.mode-stamp
+legacy/
+device-legacy.defs*

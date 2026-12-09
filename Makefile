@@ -9,7 +9,29 @@
 CC ?= cc
 CFLAGS ?= -O2 -g -Wall
 
-all: virtio-9p virtio-balloon virtio-blk vblk-client virtio-net vnet-client
+# VIRTIO_NO_MSIX=1 builds a legacy-only variant: INTx is always used and
+# the objects do not reference pci_device_get_msix_info() or
+# irqhelp_install_msix_handler(), so the binaries link and run against
+# pre-MSI-X system libraries.  Legacy objects and generated MIG servers
+# live under legacy/ so they cannot be mixed with the default build.
+VIRTIO_NO_MSIX ?=
+ifeq ($(VIRTIO_NO_MSIX),1)
+VIRTIO_BUILD_DIR := legacy
+VIRTIO_NO_MSIX_CPPFLAGS := -DVIRTIO_NO_MSIX=1
+# Legacy translator servers must not gain the two MSI-X routines (and
+# therefore must not need their ds_* stubs) when generated from a new
+# device.defs.  The rule below strips exactly those routine blocks.
+DEVICE_DEFS := device-legacy.defs
+else
+VIRTIO_BUILD_DIR := .
+VIRTIO_NO_MSIX_CPPFLAGS :=
+DEVICE_DEFS := $(HURD_INCLUDE)/device/device.defs
+endif
+override CFLAGS += $(VIRTIO_NO_MSIX_CPPFLAGS)
+
+all: $(VIRTIO_BUILD_DIR)/virtio-9p $(VIRTIO_BUILD_DIR)/virtio-balloon \
+     $(VIRTIO_BUILD_DIR)/virtio-blk $(VIRTIO_BUILD_DIR)/vblk-client \
+     $(VIRTIO_BUILD_DIR)/virtio-net $(VIRTIO_BUILD_DIR)/vnet-client
 
 # The transport core is shared by all drivers; the 9p translator adds the
 # trivfs/ports stack, the daemons link lean.
@@ -25,24 +47,37 @@ LIBS_BLK = shouldbeinlibc ihash ports iohelp fshelp trivfs pciaccess \
 # device_* (machuser), vm_deallocate (mach).
 LIBS_CLIENT = hurduser machuser
 
-OBJS9P = virtio-9p.o virtio-9p-req.o virtio-9p-ios.o $(TRANSPORT)
-OBJSBAL = virtio-balloon.o virtio-balloon-dev.o virtio-balloon-mem.o \
-          $(TRANSPORT)
+ifeq ($(VIRTIO_NO_MSIX),1)
+O := legacy/
+O_INCLUDE := -Ilegacy
+else
+O :=
+O_INCLUDE :=
+endif
+
+OBJS9P = $(O)virtio-9p.o $(O)virtio-9p-req.o $(O)virtio-9p-ios.o \
+         $(foreach obj,$(TRANSPORT),$(O)$(obj))
+OBJSBAL = $(O)virtio-balloon.o $(O)virtio-balloon-dev.o \
+          $(O)virtio-balloon-mem.o \
+          $(foreach obj,$(TRANSPORT),$(O)$(obj))
 # The shared slot-pool engine (virtio-pool.c) and the shared translator
 # scaffold (virtio-serve.c) are linked by blk and net.
 # The machdev adapter object is only built for the static link (see
 # virtio-blk-machdev.c); the toolchain invokes `make virtio-blk-machdev.o'.
-OBJSBLK = virtio-blk.o virtio-blk-dev.o virtio-blk-req.o virtio-blk-hurd.o \
-          virtio-blk-serve.o deviceServer.o notifyServer.o virtio-pool.o \
-          virtio-serve.o $(TRANSPORT)
-OBJSBLK_STATIC_EXTRA = virtio-blk-machdev.o
+OBJSBLK = $(O)virtio-blk.o $(O)virtio-blk-dev.o $(O)virtio-blk-req.o \
+          $(O)virtio-blk-hurd.o $(O)virtio-blk-serve.o $(O)deviceServer.o \
+          $(O)notifyServer.o $(O)virtio-pool.o $(O)virtio-serve.o \
+          $(foreach obj,$(TRANSPORT),$(O)$(obj))
+OBJSBLK_STATIC_EXTRA = $(O)virtio-blk-machdev.o
 # virtio-net links the trivfs/ports stack too: the binary doubles as the
 # Mach device translator (`--serve`), and it compiles in the pinned Hurd
 # tree's libbpf (bpf_impl.c + queue.c) for real filter evaluation, the
 # same substrate eth-multiplexer uses.
-OBJSNET = virtio-net.o virtio-net-dev.o virtio-net-buf.o virtio-net-hurd.o \
-          virtio-net-serve.o vnetDeviceServer.o vnetNotifyServer.o \
-          bpf_impl.o queue.o virtio-pool.o virtio-serve.o $(TRANSPORT)
+OBJSNET = $(O)virtio-net.o $(O)virtio-net-dev.o $(O)virtio-net-buf.o \
+          $(O)virtio-net-hurd.o $(O)virtio-net-serve.o \
+          $(O)vnetDeviceServer.o $(O)vnetNotifyServer.o \
+          $(O)bpf_impl.o $(O)queue.o $(O)virtio-pool.o $(O)virtio-serve.o \
+          $(foreach obj,$(TRANSPORT),$(O)$(obj))
 
 # MIG server stubs, generated the way the Hurd tree's Makeconf does it
 # (cpp pass with -DSERVERPREFIX=S_, then `mig -ccat -subrprefix __`).
@@ -75,26 +110,32 @@ MIGCOMFLAGS =
 # MIGCOM) must not be given to this one: unknown switches are forwarded
 # to the preprocessor.
 
-virtio-9p: $(OBJS9P)
+$(VIRTIO_BUILD_DIR)/virtio-9p: $(OBJS9P)
+	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) $^ -o $@ -pthread $(foreach LIB,$(LIBS),-l$(LIB))
 
-virtio-balloon: $(OBJSBAL)
+$(VIRTIO_BUILD_DIR)/virtio-balloon: $(OBJSBAL)
+	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) $^ -o $@ -pthread $(foreach LIB,$(LIBS_DAEMON),-l$(LIB))
 
-virtio-blk: $(OBJSBLK)
+$(VIRTIO_BUILD_DIR)/virtio-blk: $(OBJSBLK)
+	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) $^ -o $@ -pthread $(foreach LIB,$(LIBS_BLK),-l$(LIB))
 
-virtio-net: $(OBJSNET)
+$(VIRTIO_BUILD_DIR)/virtio-net: $(OBJSNET)
+	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) $^ -o $@ -pthread $(foreach LIB,$(LIBS_BLK),-l$(LIB))
 
-vblk-client: vblk-client.o
+$(VIRTIO_BUILD_DIR)/vblk-client: $(O)vblk-client.o
+	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) $^ -o $@ $(foreach LIB,$(LIBS_CLIENT),-l$(LIB))
 
 # vnet-client is a plain RPC client: file_name_lookup (hurduser),
 # device_* (machuser), vm_deallocate (mach).
 LIBS_VNET_CLIENT = hurduser machuser
 
-vnet-client: vnet-client.o
+$(VIRTIO_BUILD_DIR)/vnet-client: $(O)vnet-client.o
+	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) $^ -o $@ $(foreach LIB,$(LIBS_VNET_CLIENT),-l$(LIB))
 
 # device.defs (subsystem 2800) carries device_open_new only under
@@ -104,19 +145,23 @@ vnet-client: vnet-client.o
 DEFS_CPPFLAGS = $(MIGCPPFLAGS) -DDEVICE_ENABLE_DEVICE_OPEN_NEW \
                 -DHURD_SERVER=1 -DSERVERPREFIX=S_
 
-device.sdefsi: $(HURD_INCLUDE)/device/device.defs mig-mutate.h
+$(O)device.sdefsi: $(DEVICE_DEFS) mig-mutate.h
+	@mkdir -p $(dir $@)
 	$(MIG_CPP) $(DEFS_CPPFLAGS) -MD -MF $@.d $< -o $@
 
-deviceServer.c device_S.h: device.sdefsi
-	$(MIG) $(MIGCOMFLAGS) -sheader device_S.h -server deviceServer.c \
+$(O)deviceServer.c $(O)device_S.h: $(O)device.sdefsi
+	@mkdir -p $(dir $@)
+	$(MIG) $(MIGCOMFLAGS) -sheader $(O)device_S.h -server $(O)deviceServer.c \
 	    -user /dev/null -header /dev/null $<
 
-notify.sdefsi: $(HURD_INCLUDE)/mach/notify.defs
+$(O)notify.sdefsi: $(HURD_INCLUDE)/mach/notify.defs
+	@mkdir -p $(dir $@)
 	$(MIG_CPP) $(MIGCPPFLAGS) -DHURD_SERVER=1 -DSERVERPREFIX=S_ -MD -MF $@.d \
 	    $< -o $@
 
-notifyServer.c notify_S.h: notify.sdefsi
-	$(MIG) $(MIGCOMFLAGS) -sheader notify_S.h -server notifyServer.c \
+$(O)notifyServer.c $(O)notify_S.h: $(O)notify.sdefsi
+	@mkdir -p $(dir $@)
+	$(MIG) $(MIGCOMFLAGS) -sheader $(O)notify_S.h -server $(O)notifyServer.c \
 	    -user /dev/null -header /dev/null $<
 
 # The net server needs its own mutation file (different per-binary
@@ -127,23 +172,62 @@ MIGCPPFLAGS_NET = -I$(HURD_INCLUDE) -imacros vnet-mutate.h \
 DEFS_CPPFLAGS_NET = $(MIGCPPFLAGS_NET) -DDEVICE_ENABLE_DEVICE_OPEN_NEW \
                     -DHURD_SERVER=1 -DSERVERPREFIX=S_
 
-vnet-device.sdefsi: $(HURD_INCLUDE)/device/device.defs vnet-mutate.h
+$(O)vnet-device.sdefsi: $(DEVICE_DEFS) vnet-mutate.h
+	@mkdir -p $(dir $@)
 	$(MIG_CPP) $(DEFS_CPPFLAGS_NET) -MD -MF $@.d $< -o $@
 
-vnetDeviceServer.c vnet-device_S.h: vnet-device.sdefsi
-	$(MIG) $(MIGCOMFLAGS) -sheader vnet-device_S.h \
-	    -server vnetDeviceServer.c -user /dev/null -header /dev/null $<
+$(O)vnetDeviceServer.c $(O)vnet-device_S.h: $(O)vnet-device.sdefsi
+	@mkdir -p $(dir $@)
+	$(MIG) $(MIGCOMFLAGS) -sheader $(O)vnet-device_S.h \
+	    -server $(O)vnetDeviceServer.c -user /dev/null -header /dev/null $<
 
-vnet-notify.sdefsi: $(HURD_INCLUDE)/mach/notify.defs
+$(O)vnet-notify.sdefsi: $(HURD_INCLUDE)/mach/notify.defs
+	@mkdir -p $(dir $@)
 	$(MIG_CPP) $(DEFS_CPPFLAGS_NET) -MD -MF $@.d $< -o $@
 
-vnetNotifyServer.c vnet-notify_S.h: vnet-notify.sdefsi
-	$(MIG) $(MIGCOMFLAGS) -sheader vnet-notify_S.h \
-	    -server vnetNotifyServer.c -user /dev/null -header /dev/null $<
+$(O)vnetNotifyServer.c $(O)vnet-notify_S.h: $(O)vnet-notify.sdefsi
+	@mkdir -p $(dir $@)
+	$(MIG) $(MIGCOMFLAGS) -sheader $(O)vnet-notify_S.h \
+	    -server $(O)vnetNotifyServer.c -user /dev/null -header /dev/null $<
 
-# Every object depends on every header of the drivers, so that a new
-# header cannot be left out of this rule.  None of them is generated.
-%.o: %.c $(wildcard virtio*.h)
+# A legacy-only translator build generates its device server from a
+# filtered copy of the current defs.  The filter removes only the two
+# trailing MSI-X routine declarations; all preceding routine order and
+# subsystem IDs therefore stay identical to the pre-MSI-X contract.
+device-legacy.defs: $(HURD_INCLUDE)/device/device.defs
+	@mkdir -p $(dir $@)
+	sed -e '/^routine device_intr_alloc_msi(/,/);$$/d' \
+	    -e '/^routine device_intr_release_msi(/,/);$$/d' $< > $@.tmp
+	@if grep -Eq '^routine device_intr_(alloc|release)_msi\(' $@.tmp; then \
+	    echo "virtio: legacy device.defs filter left an MSI-X routine" >&2; \
+	    rm -f $@.tmp; exit 1; \
+	fi
+	@_want=$$(grep -c '^routine ' $<); _want=$$((_want - 2)); \
+	 _got=$$(grep -c '^routine ' $@.tmp); \
+	 if [ "$$_got" != "$$_want" ]; then \
+	    echo "virtio: legacy device.defs filter kept $$_got routines, want $$_want" >&2; \
+	    rm -f $@.tmp; exit 1; \
+	 fi
+	mv $@.tmp $@
+
+# Every local object uses the selected build directory.  The pattern
+# rule creates it so a clean legacy build does not need a manual mkdir.
+# Generated servers are spelled out first so the legacy build compiles
+# legacy/deviceServer.c rather than a same-named default-layout file.
+$(O)deviceServer.o: $(O)deviceServer.c $(O)device_S.h
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -D_GNU_SOURCE -c $< -o $@
+$(O)notifyServer.o: $(O)notifyServer.c $(O)notify_S.h
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -D_GNU_SOURCE -c $< -o $@
+$(O)vnetDeviceServer.o: $(O)vnetDeviceServer.c $(O)vnet-device_S.h
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -D_GNU_SOURCE -c $< -o $@
+$(O)vnetNotifyServer.o: $(O)vnetNotifyServer.c $(O)vnet-notify_S.h
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -D_GNU_SOURCE -c $< -o $@
+$(O)%.o: %.c $(wildcard virtio*.h)
+	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -D_GNU_SOURCE -c $< -o $@
 
 # The MIG stubs include "vnet-device_S.h"/"vnet-notify_S.h" (generated
@@ -152,22 +236,22 @@ vnetNotifyServer.c vnet-notify_S.h: vnet-notify.sdefsi
 # headers carry the same imports, so virtio-net-serve.o needs the paths
 # too.  All net objects include <bpf_impl.h> through virtio-net.h, from
 # the pinned tree's libbpf directory.
-vnetDeviceServer.o vnetNotifyServer.o virtio-net-serve.o: \
-    override CFLAGS += -I. -I$(HURD_SRC)
-virtio-net.o virtio-net-dev.o virtio-net-buf.o virtio-net-hurd.o \
-virtio-net-serve.o vnetDeviceServer.o vnetNotifyServer.o: \
+$(O)vnetDeviceServer.o $(O)vnetNotifyServer.o $(O)virtio-net-serve.o: \
+    override CFLAGS += -I. -I$(HURD_SRC) $(O_INCLUDE)
+$(O)virtio-net.o $(O)virtio-net-dev.o $(O)virtio-net-buf.o $(O)virtio-net-hurd.o \
+$(O)virtio-net-serve.o $(O)vnetDeviceServer.o $(O)vnetNotifyServer.o: \
     override CFLAGS += -I$(HURD_SRC)/libbpf
-vnetDeviceServer.o vnetNotifyServer.o virtio-net-serve.o: \
+$(O)vnetDeviceServer.o $(O)vnetNotifyServer.o $(O)virtio-net-serve.o: \
     virtio-net-serve.h
-virtio-net-serve.o: vnet-device_S.h vnet-notify_S.h
+$(O)virtio-net-serve.o: $(O)vnet-device_S.h $(O)vnet-notify_S.h
 
 # Every object that reads the Hurd source tree checks for it first, so
 # a wrong HURD_SRC fails with a message that names the variable instead
 # of a missing-header error from a generated MIG stub.
-HURD_SRC_OBJS = deviceServer.o notifyServer.o virtio-blk-serve.o \
-    virtio-serve.o vnetDeviceServer.o vnetNotifyServer.o virtio-net.o \
-    virtio-net-dev.o virtio-net-buf.o virtio-net-hurd.o virtio-net-serve.o \
-    bpf_impl.o queue.o
+HURD_SRC_OBJS = $(O)deviceServer.o $(O)notifyServer.o $(O)virtio-blk-serve.o \
+    $(O)virtio-serve.o $(O)vnetDeviceServer.o $(O)vnetNotifyServer.o \
+    $(O)virtio-net.o $(O)virtio-net-dev.o $(O)virtio-net-buf.o \
+    $(O)virtio-net-hurd.o $(O)virtio-net-serve.o $(O)bpf_impl.o $(O)queue.o
 $(HURD_SRC_OBJS): | check-hurd-src
 check-hurd-src:
 	@test -f '$(HURD_SRC)/libports/mig-decls.h' || { \
@@ -178,11 +262,16 @@ check-hurd-src:
 	    exit 1; }
 
 # libbpf compiled from the pinned Hurd tree into local objects, so the
-# shared 3p checkout is not polluted with build products.
-bpf_impl.o: $(HURD_SRC)/libbpf/bpf_impl.c
+# shared 3p checkout is not polluted with build products.  Prefixed by
+# $(O) like every other object: the two build modes pass different
+# CFLAGS (-DVIRTIO_NO_MSIX), and a shared bpf_impl.o/queue.o would be
+# reused across modes, mixing objects the layout split exists to avoid.
+$(O)bpf_impl.o: $(HURD_SRC)/libbpf/bpf_impl.c
+	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -D_GNU_SOURCE -I$(HURD_SRC)/libbpf -c $< -o $@
 
-queue.o: $(HURD_SRC)/libbpf/queue.c
+$(O)queue.o: $(HURD_SRC)/libbpf/queue.c
+	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -D_GNU_SOURCE -I$(HURD_SRC)/libbpf -c $< -o $@
 
 # The MIG stubs include "device_S.h"/"notify_S.h" (generated here) and
@@ -192,20 +281,33 @@ queue.o: $(HURD_SRC)/libbpf/queue.c
 # These are correctness include paths, not tunable flags, so they are
 # marked override: a command-line CFLAGS (e.g. the toolchain's
 # `CFLAGS="$(CFLAGS)"' pass-through) must not drop them.
-deviceServer.o notifyServer.o virtio-blk-serve.o: virtio-blk-serve.h
-deviceServer.o notifyServer.o virtio-blk-serve.o virtio-serve.o: \
-    override CFLAGS += -I. -I$(HURD_SRC)
-virtio-blk-serve.o: device_S.h notify_S.h
-virtio-serve.o: virtio-serve.h
+$(O)deviceServer.o $(O)notifyServer.o $(O)virtio-blk-serve.o: virtio-blk-serve.h
+$(O)deviceServer.o $(O)notifyServer.o $(O)virtio-blk-serve.o $(O)virtio-serve.o: \
+    override CFLAGS += -I. -I$(HURD_SRC) $(O_INCLUDE)
+$(O)virtio-blk-serve.o: $(O)device_S.h $(O)notify_S.h
+$(O)virtio-serve.o: virtio-serve.h
+
+# Objects depend on the Makefile itself plus a mode stamp: toggling
+# VIRTIO_NO_MSIX changes CFLAGS for every object, but make cannot see
+# that, so without this a mode switch silently reuses the other mode's
+# objects.  The stamp is rewritten only when its content changes, so
+# same-mode rebuilds stay incremental.
+$(O).mode-stamp: Makefile
+	@mkdir -p $(dir $@)
+	@echo '$(VIRTIO_NO_MSIX)' > $@.tmp
+	@if ! cmp -s $@.tmp $@ 2>/dev/null; then mv $@.tmp $@; else rm -f $@.tmp; fi
+$(OBJS9P) $(OBJSBAL) $(OBJSBLK) $(OBJSBLK_STATIC_EXTRA) $(OBJSNET) \
+    $(O)bpf_impl.o $(O)queue.o: $(O).mode-stamp
 
 clean:
 	rm -f $(OBJS9P) $(OBJSBAL) $(OBJSBLK) $(OBJSBLK_STATIC_EXTRA) \
 	    $(OBJSNET) virtio-pool.o virtio-9p \
 	    virtio-balloon virtio-blk vblk-client vblk-client.o virtio-net \
-	    vnet-client vnet-client.o \
+	    vnet-client vnet-client.o legacy/vblk-client legacy/vnet-client \
 	    device.sdefsi* deviceServer.c device_S.h notify.sdefsi* \
 	    notifyServer.c notify_S.h vnet-device.sdefsi* vnetDeviceServer.c \
 	    vnet-device_S.h vnet-notify.sdefsi* vnetNotifyServer.c \
-	    vnet-notify_S.h
+	    vnet-notify_S.h .mode-stamp bpf_impl.o queue.o
+	rm -rf legacy device-legacy.defs
 
 .PHONY: clean all check-hurd-src
