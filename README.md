@@ -103,15 +103,16 @@ make vblk-client         # direct Mach device RPC client only
 make CFLAGS=-g           # debugging build
 ```
 
-### Legacy-only build (no MSI-X at all)
+### Interrupt modes: default INTx-only, MSI-X opt-in
 
-`make VIRTIO_NO_MSIX=1` builds a variant that never uses MSI-X: INTx is
-always installed, and the binaries contain no reference to
-`pci_device_get_msix_info` or `irqhelp_install_msix_handler`, so they
-link and run against pre-MSI-X system libraries (where lazy resolution
-of those symbols would otherwise wedge the driver). Objects and
-binaries go to `legacy/` (`legacy/virtio-net`, etc.) so both builds can
-coexist. The blk/net MIG servers are generated from a filtered
+The default build never uses MSI-X: INTx is always installed, and the
+binaries contain no reference to `pci_device_get_msix_info` or
+`irqhelp_install_msix_handler`, so they link and run against pre-MSI-X
+system libraries (where lazy resolution of those symbols would otherwise
+wedge the driver). `make VIRTIO_MSIX=1` builds the MSI-X variant (single
+vector tried first, INTx fallback). Default objects and binaries go to
+`legacy/` (`legacy/virtio-net`, etc.); the MSI-X build is at top level, so
+both builds can coexist. The blk/net MIG servers are generated from a filtered
 `device.defs` without the MSI-X routines, preserving all older routine
 IDs. Observer reads (`--status`, the 9p claim check) still find the
 MSI-X enable bit by walking the PCI capability list directly, because

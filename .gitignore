@@ -19,3 +19,4 @@ vnet-client
 .mode-stamp
 legacy/
 device-legacy.defs*
+virtio-modern-test

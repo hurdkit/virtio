@@ -9,33 +9,35 @@
 CC ?= cc
 CFLAGS ?= -O2 -g -Wall
 
-# VIRTIO_NO_MSIX=1 builds a legacy-only variant: INTx is always used and
-# the objects do not reference pci_device_get_msix_info() or
-# irqhelp_install_msix_handler(), so the binaries link and run against
-# pre-MSI-X system libraries.  Legacy objects and generated MIG servers
-# live under legacy/ so they cannot be mixed with the default build.
-VIRTIO_NO_MSIX ?=
-ifeq ($(VIRTIO_NO_MSIX),1)
+# MSI-X is opt-in: VIRTIO_MSIX=1 enables single-vector MSI-X (with INTx
+# fallback); the default build is INTx-only and its objects do not reference
+# pci_device_get_msix_info() or irqhelp_install_msix_handler(), so default
+# binaries link and run against pre-MSI-X system libraries.  Default
+# (INTx-only) objects and generated MIG servers live under legacy/ so they
+# cannot be mixed with an MSI-X build; VIRTIO_MSIX=1 builds at top level.
+VIRTIO_MSIX ?=
+ifeq ($(VIRTIO_MSIX),1)
+VIRTIO_BUILD_DIR := .
+VIRTIO_MSIX_CPPFLAGS := -DVIRTIO_MSIX=1
+DEVICE_DEFS := $(HURD_INCLUDE)/device/device.defs
+else
 VIRTIO_BUILD_DIR := legacy
-VIRTIO_NO_MSIX_CPPFLAGS := -DVIRTIO_NO_MSIX=1
+VIRTIO_MSIX_CPPFLAGS := -DVIRTIO_NO_MSIX=1
 # Legacy translator servers must not gain the two MSI-X routines (and
 # therefore must not need their ds_* stubs) when generated from a new
 # device.defs.  The rule below strips exactly those routine blocks.
 DEVICE_DEFS := device-legacy.defs
-else
-VIRTIO_BUILD_DIR := .
-VIRTIO_NO_MSIX_CPPFLAGS :=
-DEVICE_DEFS := $(HURD_INCLUDE)/device/device.defs
 endif
-override CFLAGS += $(VIRTIO_NO_MSIX_CPPFLAGS)
+override CFLAGS += $(VIRTIO_MSIX_CPPFLAGS)
 
 all: $(VIRTIO_BUILD_DIR)/virtio-9p $(VIRTIO_BUILD_DIR)/virtio-balloon \
      $(VIRTIO_BUILD_DIR)/virtio-blk $(VIRTIO_BUILD_DIR)/vblk-client \
-     $(VIRTIO_BUILD_DIR)/virtio-net $(VIRTIO_BUILD_DIR)/vnet-client
+     $(VIRTIO_BUILD_DIR)/virtio-net $(VIRTIO_BUILD_DIR)/vnet-client \
+     $(VIRTIO_BUILD_DIR)/virtio-modern-test
 
 # The transport core is shared by all drivers; the 9p translator adds the
 # trivfs/ports stack, the daemons link lean.
-TRANSPORT = virtio-pci.o virtio-queue.o
+TRANSPORT = virtio-pci.o virtio-pci-modern.o virtio-queue.o
 LIBS = shouldbeinlibc ihash ports iohelp fshelp trivfs pciaccess \
        hurduser machuser irqhelp
 LIBS_DAEMON = shouldbeinlibc pciaccess machuser irqhelp
@@ -47,12 +49,12 @@ LIBS_BLK = shouldbeinlibc ihash ports iohelp fshelp trivfs pciaccess \
 # device_* (machuser), vm_deallocate (mach).
 LIBS_CLIENT = hurduser machuser
 
-ifeq ($(VIRTIO_NO_MSIX),1)
-O := legacy/
-O_INCLUDE := -Ilegacy
-else
+ifeq ($(VIRTIO_MSIX),1)
 O :=
 O_INCLUDE :=
+else
+O := legacy/
+O_INCLUDE := -Ilegacy
 endif
 
 OBJS9P = $(O)virtio-9p.o $(O)virtio-9p-req.o $(O)virtio-9p-ios.o \
@@ -112,31 +114,36 @@ MIGCOMFLAGS =
 
 $(VIRTIO_BUILD_DIR)/virtio-9p: $(OBJS9P)
 	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) $^ -o $@ -pthread $(foreach LIB,$(LIBS),-l$(LIB))
+	$(CC) $(CFLAGS) $^ -o $@ $(LDFLAGS) -pthread $(foreach LIB,$(LIBS),-l$(LIB))
 
 $(VIRTIO_BUILD_DIR)/virtio-balloon: $(OBJSBAL)
 	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) $^ -o $@ -pthread $(foreach LIB,$(LIBS_DAEMON),-l$(LIB))
+	$(CC) $(CFLAGS) $^ -o $@ $(LDFLAGS) -pthread $(foreach LIB,$(LIBS_DAEMON),-l$(LIB))
 
 $(VIRTIO_BUILD_DIR)/virtio-blk: $(OBJSBLK)
 	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) $^ -o $@ -pthread $(foreach LIB,$(LIBS_BLK),-l$(LIB))
+	$(CC) $(CFLAGS) $^ -o $@ $(LDFLAGS) -pthread $(foreach LIB,$(LIBS_BLK),-l$(LIB))
 
 $(VIRTIO_BUILD_DIR)/virtio-net: $(OBJSNET)
 	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) $^ -o $@ -pthread $(foreach LIB,$(LIBS_BLK),-l$(LIB))
+	$(CC) $(CFLAGS) $^ -o $@ $(LDFLAGS) -pthread $(foreach LIB,$(LIBS_BLK),-l$(LIB))
 
 $(VIRTIO_BUILD_DIR)/vblk-client: $(O)vblk-client.o
 	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) $^ -o $@ $(foreach LIB,$(LIBS_CLIENT),-l$(LIB))
+	$(CC) $(CFLAGS) $^ -o $@ $(LDFLAGS) $(foreach LIB,$(LIBS_CLIENT),-l$(LIB))
 
 # vnet-client is a plain RPC client: file_name_lookup (hurduser),
 # device_* (machuser), vm_deallocate (mach).
 LIBS_VNET_CLIENT = hurduser machuser
 
+$(VIRTIO_BUILD_DIR)/virtio-modern-test: $(O)virtio-modern-test.o \
+    $(foreach obj,$(TRANSPORT),$(O)$(obj))
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) $^ -o $@ $(LDFLAGS) -pthread $(foreach LIB,$(LIBS_DAEMON),-l$(LIB))
+
 $(VIRTIO_BUILD_DIR)/vnet-client: $(O)vnet-client.o
 	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) $^ -o $@ $(foreach LIB,$(LIBS_VNET_CLIENT),-l$(LIB))
+	$(CC) $(CFLAGS) $^ -o $@ $(LDFLAGS) $(foreach LIB,$(LIBS_VNET_CLIENT),-l$(LIB))
 
 # device.defs (subsystem 2800) carries device_open_new only under
 # DEVICE_ENABLE_DEVICE_OPEN_NEW; with it, ds_device_open_new is
@@ -264,7 +271,7 @@ check-hurd-src:
 # libbpf compiled from the pinned Hurd tree into local objects, so the
 # shared 3p checkout is not polluted with build products.  Prefixed by
 # $(O) like every other object: the two build modes pass different
-# CFLAGS (-DVIRTIO_NO_MSIX), and a shared bpf_impl.o/queue.o would be
+# CFLAGS (-DVIRTIO_MSIX), and a shared bpf_impl.o/queue.o would be
 # reused across modes, mixing objects the layout split exists to avoid.
 $(O)bpf_impl.o: $(HURD_SRC)/libbpf/bpf_impl.c
 	@mkdir -p $(dir $@)
@@ -288,13 +295,13 @@ $(O)virtio-blk-serve.o: $(O)device_S.h $(O)notify_S.h
 $(O)virtio-serve.o: virtio-serve.h
 
 # Objects depend on the Makefile itself plus a mode stamp: toggling
-# VIRTIO_NO_MSIX changes CFLAGS for every object, but make cannot see
+# VIRTIO_MSIX changes CFLAGS for every object, but make cannot see
 # that, so without this a mode switch silently reuses the other mode's
 # objects.  The stamp is rewritten only when its content changes, so
 # same-mode rebuilds stay incremental.
 $(O).mode-stamp: Makefile
 	@mkdir -p $(dir $@)
-	@echo '$(VIRTIO_NO_MSIX)' > $@.tmp
+	@echo '$(VIRTIO_MSIX)' > $@.tmp
 	@if ! cmp -s $@.tmp $@ 2>/dev/null; then mv $@.tmp $@; else rm -f $@.tmp; fi
 $(OBJS9P) $(OBJSBAL) $(OBJSBLK) $(OBJSBLK_STATIC_EXTRA) $(OBJSNET) \
     $(O)bpf_impl.o $(O)queue.o: $(O).mode-stamp

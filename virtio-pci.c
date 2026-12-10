@@ -16,6 +16,7 @@
 #include <unistd.h>
 
 #include "virtio-pci.h"
+#include "virtio-pci-modern.h"
 
 #define PCI_REG_COMMAND 0x04
 #define PCI_COMMAND_IO 0x1
@@ -311,6 +312,23 @@ virtio_pci_probe (struct virtio_pci_dev *v, const char *override)
    stops new notifications, and only then reset the device.  The
    disable clears the mirror, so the config base each side uses agrees
    again.  */
+static uint8_t
+virtio_pci_status_rd (struct virtio_pci_dev *v)
+{
+  if (v->transport == VIRTIO_TRANSPORT_KIND_MODERN)
+    return *(volatile uint8_t *) (v->modern_common + VIRTIO_PCIRC_DEVICE_STATUS);
+  return virtio_pci_inb (v, VIRTIO_PCI_STATUS);
+}
+
+static void
+virtio_pci_status_wr (struct virtio_pci_dev *v, uint8_t val)
+{
+  if (v->transport == VIRTIO_TRANSPORT_KIND_MODERN)
+    *(volatile uint8_t *) (v->modern_common + VIRTIO_PCIRC_DEVICE_STATUS) = val;
+  else
+    virtio_pci_outb (v, VIRTIO_PCI_STATUS, val);
+}
+
 static void
 virtio_pci_reset_device (struct virtio_pci_dev *v)
 {
@@ -320,8 +338,22 @@ virtio_pci_reset_device (struct virtio_pci_dev *v)
     return;
   if (v->msix_enabled)
     virtio_pci_msix_disable (v);
-  virtio_pci_outb (v, VIRTIO_PCI_STATUS, 0);
-  usleep (10 * 1000);
+  virtio_pci_status_wr (v, 0);
+  if (v->transport == VIRTIO_TRANSPORT_KIND_MODERN)
+    {
+      /* Modern reset is a full device reset: poll until status reads 0.  */
+      int i;
+
+      for (i = 0; i < 100; i++)
+        {
+          if (virtio_pci_status_rd (v) == 0)
+            break;
+          usleep (1000);
+        }
+      v->msix_enabled = 0;
+    }
+  else
+    usleep (10 * 1000);
 }
 
 /* Reset, ACKNOWLEDGE, DRIVER.  */
@@ -334,19 +366,18 @@ virtio_pci_reset (struct virtio_pci_dev *v)
 void
 virtio_pci_set_driver (struct virtio_pci_dev *v)
 {
-  virtio_pci_outb (v, VIRTIO_PCI_STATUS, VIRTIO_S_ACKNOWLEDGE);
-  virtio_pci_outb (v, VIRTIO_PCI_STATUS,
-                   VIRTIO_S_ACKNOWLEDGE | VIRTIO_S_DRIVER);
+  virtio_pci_status_wr (v, VIRTIO_S_ACKNOWLEDGE);
+  virtio_pci_status_wr (v, VIRTIO_S_ACKNOWLEDGE | VIRTIO_S_DRIVER);
 }
 
 error_t
 virtio_pci_driver_ok (struct virtio_pci_dev *v)
 {
-  virtio_pci_outb (v, VIRTIO_PCI_STATUS,
-                   VIRTIO_S_ACKNOWLEDGE | VIRTIO_S_DRIVER | VIRTIO_S_DRIVER_OK);
+  virtio_pci_status_wr (v, VIRTIO_S_ACKNOWLEDGE | VIRTIO_S_DRIVER
+                           | VIRTIO_S_DRIVER_OK);
   /* The device does not acknowledge DRIVER_OK; the readback only proves the
      bits are writable and readable.  */
-  if ((virtio_pci_inb (v, VIRTIO_PCI_STATUS)
+  if ((virtio_pci_status_rd (v)
        & (VIRTIO_S_ACKNOWLEDGE | VIRTIO_S_DRIVER | VIRTIO_S_DRIVER_OK))
       != (VIRTIO_S_ACKNOWLEDGE | VIRTIO_S_DRIVER | VIRTIO_S_DRIVER_OK))
     return EIO;
@@ -368,24 +399,55 @@ virtio_pci_quiesce (struct virtio_pci_dev *v)
 uint32_t
 virtio_pci_read_host_features (struct virtio_pci_dev *v)
 {
+  if (v->transport == VIRTIO_TRANSPORT_KIND_MODERN)
+    return (uint32_t) virtio_pci_read_host_features64 (v);
   return virtio_pci_inl (v, VIRTIO_PCI_HOST_FEATURES);
 }
 
 void
 virtio_pci_set_guest_features (struct virtio_pci_dev *v, uint32_t features)
 {
-  virtio_pci_outl (v, VIRTIO_PCI_GUEST_FEATURES, features);
+  if (v->transport == VIRTIO_TRANSPORT_KIND_MODERN)
+    /* Modern negotiation must include VIRTIO_F_VERSION_1 (bit 32); legacy
+       callers passing only low features would otherwise silently produce
+       an invalid modern negotiation.  Inject it here so every existing
+       driver is correct in modern mode without changes.  */
+    virtio_pci_set_guest_features64 (v, features | VIRTIO_F_VERSION_1);
+  else
+    virtio_pci_outl (v, VIRTIO_PCI_GUEST_FEATURES, features);
 }
 
 uint32_t
 virtio_pci_read_guest_features (struct virtio_pci_dev *v)
 {
+  if (v->transport == VIRTIO_TRANSPORT_KIND_MODERN)
+    {
+      uint32_t lo;
+
+      *(volatile uint32_t *) (v->modern_common + VIRTIO_PCIRC_GUEST_FEATURE_SELECT) = 0;
+      lo = *(volatile uint32_t *) (v->modern_common + VIRTIO_PCIRC_GUEST_FEATURE);
+      return lo;
+    }
   return virtio_pci_inl (v, VIRTIO_PCI_GUEST_FEATURES);
 }
 
 uint8_t
 virtio_pci_read_isr (struct virtio_pci_dev *v)
 {
+  if (v->transport == VIRTIO_TRANSPORT_KIND_MODERN)
+    {
+      /* ISR capability is a byte register; generation bump on config bits.  */
+      uint8_t isr = v->modern_isr ? *(volatile uint8_t *) v->modern_isr : 0;
+      uint8_t gen = *(volatile uint8_t *)
+          (v->modern_common + VIRTIO_PCIRC_CONFIG_GENERATION);
+
+      if (gen != v->modern_config_generation)
+        {
+          v->modern_config_generation = gen;
+          isr |= VIRTIO_PCI_ISR_CONFIG;
+        }
+      return isr;
+    }
   return virtio_pci_inb (v, VIRTIO_PCI_ISR);
 }
 
@@ -394,30 +456,42 @@ virtio_pci_read_isr (struct virtio_pci_dev *v)
 uint8_t
 virtio_pci_read_status (struct virtio_pci_dev *v)
 {
-  return virtio_pci_inb (v, VIRTIO_PCI_STATUS);
+  return virtio_pci_status_rd (v);
 }
 
 uint32_t
 virtio_pci_read_config (struct virtio_pci_dev *v, int off)
 {
+  if (v->transport == VIRTIO_TRANSPORT_KIND_MODERN)
+    return *(volatile uint32_t *) (v->modern_device_cfg + off);
   return virtio_pci_inl (v, virtio_pci_config_off (v) + off);
 }
 
 void
 virtio_pci_write_config (struct virtio_pci_dev *v, int off, uint32_t val)
 {
-  virtio_pci_outl (v, virtio_pci_config_off (v) + off, val);
+  if (v->transport == VIRTIO_TRANSPORT_KIND_MODERN)
+    *(volatile uint32_t *) (v->modern_device_cfg + off) = val;
+  else
+    virtio_pci_outl (v, virtio_pci_config_off (v) + off, val);
 }
 
 uint16_t
 virtio_pci_read_queue_num (struct virtio_pci_dev *v)
 {
+  if (v->transport == VIRTIO_TRANSPORT_KIND_MODERN)
+    return *(volatile uint16_t *) (v->modern_common + VIRTIO_PCIRC_QUEUE_SIZE);
   return virtio_pci_inw (v, VIRTIO_PCI_QUEUE_NUM);
 }
 
 uint32_t
 virtio_pci_read_queue_pfn (struct virtio_pci_dev *v)
 {
+  /* Modern has no QUEUE_PFN (explicit desc/avail/used addresses are
+     programmed by queue setup); this legacy-only accessor returns 0 on a
+     modern device rather than a fabricated PFN.  */
+  if (v->transport == VIRTIO_TRANSPORT_KIND_MODERN)
+    return 0;
   return virtio_pci_inl (v, VIRTIO_PCI_QUEUE_PFN);
 }
 
@@ -599,6 +673,9 @@ virtio_pci_msix_enable (struct virtio_pci_dev *v, uint32_t addr_lo,
   size_t i;
   error_t err;
 
+  if (v->transport == VIRTIO_TRANSPORT_KIND_MODERN)
+    return virtio_pci_modern_msix_enable (v, addr_lo, addr_hi, data,
+                                          queues, nqueues);
   if (v->msix_enabled)
     return EBUSY;
   /* The recorded-queue array bounds what disable can clear; programming
@@ -719,6 +796,11 @@ virtio_pci_msix_disable (struct virtio_pci_dev *v)
   const struct pci_msix_info *msix = v->msix_info;
   uint16_t flags;
 
+  if (v->transport == VIRTIO_TRANSPORT_KIND_MODERN)
+    {
+      virtio_pci_modern_msix_disable (v);
+      return;
+    }
   if (!v->msix_enabled)
     return;
 

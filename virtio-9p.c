@@ -28,10 +28,12 @@
 #include <unistd.h>
 
 #include "virtio-9p.h"
+#include "virtio-pci-modern.h"
 
 const char *argp_program_version = "virtio-9p 0.1";
 
 static const char *opt_device;
+static const char *opt_transport;
 static const char *opt_mount_tag = V9P_DEFAULT_MOUNT_TAG;
 static int opt_selftest;
 static int opt_force;
@@ -42,6 +44,7 @@ static const struct argp_option options[] =
   {"device", 'd', "0000:00:05.0", 0,
    "Use the virtio-9p device at this PCI slot instead of the one with "
    "the requested mount tag"},
+  {"transport", 'T', "MODE", 0, "auto|legacy|modern"},
   {"mount-tag", 't', "NAME", 0,
    "Serve the virtio-9p device with mount tag NAME (default hostshare)"},
   {"force", 'f', 0, 0,
@@ -60,6 +63,9 @@ parse_opt (int key, char *arg, struct argp_state *state)
     {
     case 'd':
       opt_device = arg;
+      break;
+    case 'T':
+      opt_transport = arg;
       break;
     case 't':
       opt_mount_tag = arg;
@@ -347,6 +353,7 @@ struct virtio_pci_dev v9p_pci =
 {
   .name = "virtio-9p",
   .device_id = V9P_DEVICE_VIRTIO_9P,
+  .virtio_id = 9,
 };
 struct virtio_queue v9p_q;
 int v9p_event_idx;
@@ -520,7 +527,9 @@ v9p_pci_probe (const char *override)
       /* An explicit PCI slot: the device there must still carry the
          requested mount tag, or the translator would serve another
          share under the client's name.  */
-      err = virtio_pci_probe (&v9p_pci, override);
+      v9p_pci.transport_mode = virtio_transport_mode_resolve (opt_transport);
+      err = virtio_pci_probe_transport (&v9p_pci, override,
+                                         v9p_pci.transport_mode);
       if (err)
         return err;
       return v9p_check_claimable ();
@@ -675,6 +684,7 @@ main (int argc, char **argv)
   struct trivfs_control *fsys;
 
   argp_parse (&argp, argc, argv, 0, 0, 0);
+  virtio_pci_set_transport_flag (opt_transport);
 
   if (opt_selftest)
     {

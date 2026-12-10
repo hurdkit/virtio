@@ -26,6 +26,7 @@
 #include <device/net_status.h>
 
 #include "virtio-net.h"
+#include "virtio-pci-modern.h"
 
 const char *argp_program_version = "virtio-net 0.1";
 
@@ -46,6 +47,7 @@ enum {
 };
 
 static const char *opt_device;
+static const char *opt_transport;
 static int opt_selftest;
 static int opt_traffic;
 static int opt_status;
@@ -56,6 +58,7 @@ static const struct argp_option options[] =
 {
   {"device", 'd', "DOM:BUS:DEV.FN", 0,
    "Use the virtio-net device at this PCI slot instead of the first match"},
+  {"transport", 'T', "MODE", 0, "auto|legacy|modern"},
   {"selftest", 's', 0, 0,
    "Bring the device up, run the Phase 1/2 selftest, and exit"},
   {"selftest-traffic", OPT_TRAFFIC, 0, 0,
@@ -97,6 +100,9 @@ parse_opt (int key, char *arg, struct argp_state *state)
     {
     case 'd':
       opt_device = arg;
+      break;
+    case 'T':
+      opt_transport = arg;
       break;
     case 's':
       opt_selftest = 1;
@@ -160,7 +166,9 @@ vnet_status (const char *override)
 
   v.name = "virtio-net";
   v.device_id = VNET_DEVICE_ID;
-  err = virtio_pci_probe (&v, override);
+  v.virtio_id = 1;
+  v.transport_mode = virtio_transport_mode_resolve (opt_transport);
+  err = virtio_pci_probe_transport (&v, override, v.transport_mode);
   if (err)
     return err;
   /* A running driver may have enabled MSI-X, shifting the config
@@ -664,6 +672,7 @@ main (int argc, char **argv)
   setvbuf (stderr, NULL, _IOLBF, 0);
   setvbuf (stdout, NULL, _IOLBF, 0);
   argp_parse (&argp, argc, argv, 0, 0, 0);
+  virtio_pci_set_transport_flag (opt_transport);
 
   if (opt_traffic && !opt_selftest)
     error (1, 0, "--selftest-traffic only applies to --selftest");

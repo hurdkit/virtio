@@ -21,6 +21,7 @@
 #include <unistd.h>
 
 #include "virtio-net.h"
+#include "virtio-pci-modern.h"
 
 /* Link-state bit from virtio_net_config.status (VIRTIO_NET_S_LINK_UP).  */
 #define VNET_STATUS_LINK_UP 1
@@ -35,8 +36,10 @@ vnet_dev_bring_up (struct vnet_dev *d, const char *override)
 
   d->pci.name = "virtio-net";
   d->pci.device_id = VNET_DEVICE_ID;
+  d->pci.virtio_id = 1;
+  d->pci.transport_mode = virtio_transport_mode_resolve (NULL);
 
-  err = virtio_pci_probe (&d->pci, override);
+  err = virtio_pci_probe_transport (&d->pci, override, d->pci.transport_mode);
   if (err)
     return err;
 

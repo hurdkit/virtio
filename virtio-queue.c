@@ -23,6 +23,7 @@
 #include <unistd.h>
 
 #include "virtio-queue.h"
+#include "virtio-pci-modern.h"
 
 static inline void
 virtio_wmb (void)
@@ -82,7 +83,10 @@ virtio_queue_setup (struct virtio_pci_dev *v, struct virtio_queue *q,
 
   q->pci = v;
   q->index = index;
-  virtio_pci_outw (v, VIRTIO_PCI_QUEUE_SEL, index);
+  if (v->transport == VIRTIO_TRANSPORT_KIND_MODERN)
+    *(volatile uint16_t *) (v->modern_common + VIRTIO_PCIRC_QUEUE_SELECT) = index;
+  else
+    virtio_pci_outw (v, VIRTIO_PCI_QUEUE_SEL, index);
   num = virtio_pci_read_queue_num (v);
   if (num == 0 || num > VIRTIO_QUEUE_MAX || (num & (num - 1)) != 0)
     {
@@ -134,14 +138,46 @@ virtio_queue_setup (struct virtio_pci_dev *v, struct virtio_queue *q,
     q->desc[i].next = i + 1;
   q->desc[num - 1].next = VIRTIO_QUEUE_NO_DESC;
 
-  virtio_pci_outl (v, VIRTIO_PCI_QUEUE_PFN, region_phys >> 12);
-  if (virtio_pci_inl (v, VIRTIO_PCI_QUEUE_PFN) != region_phys >> 12)
+  if (v->transport == VIRTIO_TRANSPORT_KIND_MODERN)
     {
-      fprintf (stderr, "%s: queue %u: QUEUE_PFN readback mismatch "
-              "(wrote 0x%llx, read 0x%llx)\n",
-              v->name, index, (unsigned long long) (region_phys >> 12),
-              (unsigned long long) virtio_pci_read_queue_pfn (v));
-      return EIO;
+      /* Modern: explicit desc/avail/used phys addresses + enable.  The
+         vring layout is identical; sub-region bases derive from the
+         offsets computed above.  */
+      uint64_t desc_p = region_phys;
+      uint64_t avail_p = region_phys + avail_off;
+      uint64_t used_p = region_phys + used_off;
+      volatile uint8_t *cc = v->modern_common;
+
+      *(volatile uint32_t *) (cc + VIRTIO_PCIRC_QUEUE_DESC_LO) = (uint32_t) desc_p;
+      *(volatile uint32_t *) (cc + VIRTIO_PCIRC_QUEUE_DESC_HI) = (uint32_t) (desc_p >> 32);
+      *(volatile uint32_t *) (cc + VIRTIO_PCIRC_QUEUE_AVAIL_LO) = (uint32_t) avail_p;
+      *(volatile uint32_t *) (cc + VIRTIO_PCIRC_QUEUE_AVAIL_HI) = (uint32_t) (avail_p >> 32);
+      *(volatile uint32_t *) (cc + VIRTIO_PCIRC_QUEUE_USED_LO) = (uint32_t) used_p;
+      *(volatile uint32_t *) (cc + VIRTIO_PCIRC_QUEUE_USED_HI) = (uint32_t) (used_p >> 32);
+      *(volatile uint16_t *) (cc + VIRTIO_PCIRC_QUEUE_ENABLE) = 1;
+      __sync_synchronize ();
+      if (*(volatile uint16_t *) (cc + VIRTIO_PCIRC_QUEUE_ENABLE) != 1)
+        {
+          fprintf (stderr, "%s: queue %u: modern queue_enable readback is 0\n",
+                   v->name, index);
+          return EIO;
+        }
+      /* Cache the notify offset while queue_select still names this queue:
+         notify must not re-select (that would race other submitters).  */
+      q->notify_off = *(volatile uint16_t *)
+          (cc + VIRTIO_PCIRC_QUEUE_NOTIFY_OFF) * v->modern_notify_mult;
+    }
+  else
+    {
+      virtio_pci_outl (v, VIRTIO_PCI_QUEUE_PFN, region_phys >> 12);
+      if (virtio_pci_inl (v, VIRTIO_PCI_QUEUE_PFN) != region_phys >> 12)
+        {
+          fprintf (stderr, "%s: queue %u: QUEUE_PFN readback mismatch "
+                  "(wrote 0x%llx, read 0x%llx)\n",
+                  v->name, index, (unsigned long long) (region_phys >> 12),
+                  (unsigned long long) virtio_pci_read_queue_pfn (v));
+          return EIO;
+        }
     }
   fprintf (stderr, "%s: queue %u: %u entries, region 0x%llx+%zu "
            "(phys 0x%llx)\n", v->name, index, num,
@@ -228,7 +264,7 @@ virtio_queue_post_head_n (struct virtio_queue *q, const struct virtio_buf *bufs,
   (*q->avail_idx)++;
   virtio_wmb ();
   if (notify)
-    virtio_pci_outw (q->pci, VIRTIO_PCI_QUEUE_NOTIFY, q->index);
+    virtio_queue_notify_dev (q);
   if (head_out)
     *head_out = head;
   pthread_mutex_unlock (&q->lock);
@@ -251,12 +287,21 @@ virtio_queue_post_head_deferred (struct virtio_queue *q,
 }
 
 void
+virtio_queue_notify_dev (struct virtio_queue *q)
+{
+  if (q->pci->transport == VIRTIO_TRANSPORT_KIND_MODERN)
+    *(volatile uint16_t *) (q->pci->modern_notify + q->notify_off) = q->index;
+  else
+    virtio_pci_outw (q->pci, VIRTIO_PCI_QUEUE_NOTIFY, q->index);
+}
+
+void
 virtio_queue_notify (struct virtio_queue *q)
 {
   /* The fence orders the avail publishes of any deferred posts before
      the kick, independent of the posting path that preceded it.  */
   virtio_wmb ();
-  virtio_pci_outw (q->pci, VIRTIO_PCI_QUEUE_NOTIFY, q->index);
+  virtio_queue_notify_dev (q);
 }
 
 error_t

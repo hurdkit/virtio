@@ -60,20 +60,54 @@
 
 #define VIRTIO_VENDOR_REDHAT_QUMRANET 0x1af4
 
-/* Build-time interrupt policy.  The default build tries one MSI-X vector
-   and falls back to INTx.  A legacy-only build (VIRTIO_NO_MSIX=1 in the
-   virtio Makefile) never references the MSI-X capability getter or the
-   libirqhelp MSI-X helper, so it can link and run against pre-MSI-X
-   system libraries; it still recognises a device left MSI-X-enabled by
-   another process so its config reads use the shifted base.  */
-#ifdef VIRTIO_NO_MSIX
-#define VIRTIO_MSIX_ENABLED_BUILD 0
-#else
+/* Build-time interrupt policy.  MSI-X is opt-in: VIRTIO_MSIX=1 builds try
+   one MSI-X vector and fall back to INTx.  The default build (no
+   VIRTIO_MSIX) is INTx-only and never references the MSI-X capability
+   getter or the libirqhelp MSI-X helper, so it links and runs against
+   pre-MSI-X system libraries; it still recognises a device left
+   MSI-X-enabled by another process so config reads use the shifted base.
+   The Makefile passes -DVIRTIO_NO_MSIX=1 for the default build and
+   -DVIRTIO_MSIX=1 for the opt-in build.  */
+#if defined(VIRTIO_MSIX) && !defined(VIRTIO_NO_MSIX)
 #define VIRTIO_MSIX_ENABLED_BUILD 1
+#else
+#define VIRTIO_MSIX_ENABLED_BUILD 0
 #endif
+
+/* Transport binding (modern plan MD1): 0 = legacy (default for every
+   zero-initialized struct), 1 = modern/MMIO.  Set once at probe; all
+   transport-dispatched helpers key off it.  */
+enum virtio_transport_kind
+{
+  VIRTIO_TRANSPORT_KIND_LEGACY = 0,
+  VIRTIO_TRANSPORT_KIND_MODERN = 1
+};
 
 struct virtio_pci_dev {
   struct pci_device *dev;
+  enum virtio_transport_kind transport;
+  /* Modern-transport state (meaningful only when transport == MODERN):
+     MMIO mappings are kept for the device lifetime and dropped at
+     teardown after quiesce.  Offsets are within their capability BARs.  */
+  volatile uint8_t *modern_common;
+  volatile uint8_t *modern_notify;
+  volatile uint8_t *modern_isr;
+  volatile uint8_t *modern_device_cfg;
+  /* Mapped sizes matching the pointers above (for exact unmap).  */
+  uint64_t modern_common_len, modern_notify_len;
+  uint64_t modern_isr_len, modern_device_cfg_len;
+  uint32_t modern_notify_base_off;
+  uint32_t modern_notify_mult;
+  uint16_t modern_num_queues;
+  uint8_t modern_config_generation;
+  /* Virtio device ID (1=net, 2=blk, 16=gpu, 18=input, 25=sound) for
+     modern matching (PCI 0x1040+id); legacy matching uses device_id.  */
+  uint16_t virtio_id;
+  /* Runtime transport selection (plan §2.6): set by the driver front-end
+     from --transport/$VIRTIO_TRANSPORT before attach; AUTO (0) keeps
+     today's behavior.  Values mirror enum virtio_transport_mode in
+     virtio-pci-modern.h without requiring that header here.  */
+  int transport_mode;
   pciaddr_t io_base;
   pciaddr_t io_size;
   /* Set once probe finished and the registers are usable.  The
@@ -140,7 +174,8 @@ typedef int (*virtio_pci_match_fn) (struct virtio_pci_dev *v, void *arg);
 error_t virtio_pci_probe_match (struct virtio_pci_dev *, const char *override,
                                 virtio_pci_match_fn match, void *arg);
 
-/* Handshake primitives; each device composes its own policy.  */
+/* Handshake primitives; each device composes its own policy.  All are
+   transport-dispatched (legacy port I/O or modern MMIO common config).  */
 void virtio_pci_reset (struct virtio_pci_dev *);
 void virtio_pci_set_driver (struct virtio_pci_dev *);
 uint32_t virtio_pci_read_host_features (struct virtio_pci_dev *);

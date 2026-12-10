@@ -20,6 +20,7 @@
 #include <mach.h>          /* mach_print: kernel console before stdio */
 
 #include "virtio-blk.h"
+#include "virtio-pci-modern.h"
 
 const char *argp_program_version = "virtio-blk 0.1";
 
@@ -38,6 +39,7 @@ enum {
 };
 
 static const char *opt_device;
+static const char *opt_transport;
 static int opt_selftest;
 static int opt_status;
 static int opt_write_test;
@@ -56,6 +58,8 @@ static const struct argp_option options[] =
 {
   {"device", 'd', "DOM:BUS:DEV.FN", 0,
    "Use the virtio-blk device at this PCI slot instead of the first match"},
+  {"transport", 'T', "MODE", 0,
+   "auto|legacy|modern transport selection (default auto; env VIRTIO_TRANSPORT)"},
   {"selftest", 's', 0, 0,
    "Bring the device up, run the Phase 1 datapath selftest, and exit"},
   {"write-test", OPT_WRITE_TEST, 0, 0,
@@ -95,6 +99,9 @@ parse_opt (int key, char *arg, struct argp_state *state)
     {
     case 'd':
       opt_device = arg;
+      break;
+    case 'T':
+      opt_transport = arg;
       break;
     case 's':
       opt_selftest = 1;
@@ -276,7 +283,9 @@ vblk_status (const char *override)
 
   v.name = "virtio-blk";
   v.device_id = VBLK_DEVICE_ID;
-  err = virtio_pci_probe (&v, override);
+  v.virtio_id = 2;
+  v.transport_mode = virtio_transport_mode_resolve (opt_transport);
+  err = virtio_pci_probe_transport (&v, override, v.transport_mode);
   if (err)
     return err;
   /* A running driver may have enabled MSI-X, shifting the config
@@ -632,6 +641,7 @@ main (int argc, char **argv)
   mach_port_t next_task;
 
   argp_parse (&argp, argc, argv, 0, 0, 0);
+  virtio_pci_set_transport_flag (opt_transport);
 
   if (opt_write_test && !opt_selftest)
     error (1, 0, "--write-test only applies to --selftest");

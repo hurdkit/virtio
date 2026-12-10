@@ -17,6 +17,7 @@
 #include <unistd.h>
 
 #include "virtio-blk.h"
+#include "virtio-pci-modern.h"
 
 static error_t
 vblk_dev_start_up (struct vblk_dev *d)
@@ -110,7 +111,10 @@ vblk_dev_attach (struct vblk_dev *d, const char *override,
 {
   d->pci.name = "virtio-blk";
   d->pci.device_id = VBLK_DEVICE_ID;
-  return virtio_pci_probe_ex (&d->pci, override, exclude, nexclude);
+  d->pci.virtio_id = 2;
+  d->pci.transport_mode = virtio_transport_mode_resolve (NULL);
+  return virtio_pci_probe_transport_ex (&d->pci, override, exclude, nexclude,
+                                         d->pci.transport_mode);
 }
 
 error_t

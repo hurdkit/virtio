@@ -13,6 +13,7 @@
 #include <string.h>
 
 #include "virtio-balloon.h"
+#include "virtio-pci-modern.h"
 
 /* The legacy balloon config region and the PFN arrays are little-endian
    on the wire (the balloon device is the documented exception among virtio
@@ -35,8 +36,10 @@ vballoon_dev_bring_up (struct vballoon *b, const char *override)
 
   b->pci.name = "virtio-balloon";
   b->pci.device_id = VBALLOON_DEVICE_ID;
+  b->pci.virtio_id = 5;
+  b->pci.transport_mode = virtio_transport_mode_resolve (NULL);
 
-  err = virtio_pci_probe (&b->pci, override);
+  err = virtio_pci_probe_transport (&b->pci, override, b->pci.transport_mode);
   if (err)
     return err;
 

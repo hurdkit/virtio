@@ -83,6 +83,10 @@ struct virtio_queue {
   pthread_mutex_t lock;
   pthread_cond_t cv;
   uint64_t region_phys;
+  /* Modern transport only: cached queue_notify_off * multiplier, read once
+     at setup (queue_select is still pointing at this queue then).  Legacy
+     notify is a port write of the index and does not use this.  */
+  uint32_t notify_off;
 };
 
 #define VIRTIO_IRQ_MAX_QUEUES 8
@@ -131,6 +135,9 @@ error_t virtio_queue_post_head_deferred (struct virtio_queue *,
 /* Kick the device after deferred posts.  Safe (if pointless) with
    nothing new posted.  */
 void virtio_queue_notify (struct virtio_queue *);
+/* Transport notify for one queue: legacy port write of the index, modern
+   MMIO write at the cached notify offset.  Internal (post/kick paths).  */
+void virtio_queue_notify_dev (struct virtio_queue *);
 
 /* Wait for one used entry and return it; the completed descriptor chain is
    recycled.  TIMEOUT_SEC bounds the interrupt wait (the fallback for a lost
