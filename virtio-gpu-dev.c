@@ -277,6 +277,13 @@ vgpu_dev_scanout_setup (struct vgpu *g)
   uint64_t bytes;
   error_t err;
 
+  /* Single-call contract: bring-up calls this once.  A second call
+     would leak the first backing allocation (DMA is never freed by
+     design, see virtio-gpu.h) and recreate the resource under the
+     device.  Refuse loudly instead. */
+  if (g->fb || g->resource_created)
+    return EBUSY;
+
   if (vgpu_bpp_bytes (g->format) == 0)
     {
       fprintf (stderr, "virtio-gpu: unsupported format %u\n", g->format);

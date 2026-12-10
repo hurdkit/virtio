@@ -1,0 +1,6 @@
+{
+  global:
+    driver_virtio_input_ops;
+  local:
+    *;
+};

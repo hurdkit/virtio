@@ -18,6 +18,8 @@ virtio-net
 vnet-client
 virtio-gpu
 virtio-gpu-console.so
+virtio-input
+virtio-input-console.so
 .mode-stamp
 legacy/
 device-legacy.defs*

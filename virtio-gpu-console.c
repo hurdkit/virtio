@@ -74,6 +74,12 @@ struct vgpu_refcell {
 struct vgpu_display {
   struct vgpu *gpu;
   bdf_font_t font;
+  /* Per-instance options parsed in init(), consumed in start().
+     Stored on the handle (not file statics): the framework inits all
+     drivers before starting any, so statics would let a second
+     instance overwrite the first's slot/font. */
+  const char *opt_font_file;
+  const char *opt_device_slot;
   uint32_t cols, rows;      /* physical text matrix: gpu pixels / cell */
   /* Virtual-console size as reported by set_dimension (clamped to the
      physical matrix).  Writes/scrolls bound against this, not the
@@ -544,9 +550,6 @@ static struct display_ops vgpu_display_ops = {
 
 /* --- driver_ops (module entry points) --- */
 
-static const char *opt_font_file;
-static const char *opt_device_slot;
-
 /* Long-only options need their own keys (argp passes positionals with
    ARGP_KEY_ARG=0, so 0 cannot be an option key).  `--device` must NOT
    take the short `-d` key: the console framework's own command line
@@ -565,22 +568,31 @@ static const struct argp_option vgpu_driver_options[] = {
   {0}
 };
 
+/* Parse context passed as argp's input: the per-instance handle plus
+   the position out-param (vga.c passes only the latter; we need both
+   so options land on the right instance when the framework inits
+   several drivers before starting any). */
+struct vgpu_parse_ctx {
+  struct vgpu_display *d;
+  int *pos;
+};
+
 static error_t
 vgpu_driver_parse_opt (int key, char *arg, struct argp_state *state)
 {
-  int *pos = (int *) state->input;
+  struct vgpu_parse_ctx *ctx = (struct vgpu_parse_ctx *) state->input;
 
   switch (key)
     {
-    case OPT_FONT: opt_font_file = arg; break;
-    case OPT_DEVICE: opt_device_slot = arg; break;
+    case OPT_FONT: ctx->d->opt_font_file = arg; break;
+    case OPT_DEVICE: ctx->d->opt_device_slot = arg; break;
     case ARGP_KEY_END:
       break;
     default:
       return ARGP_ERR_UNKNOWN;
     }
 
-  *pos = state->next;
+  *ctx->pos = state->next;
   return 0;
 }
 
@@ -598,22 +610,9 @@ vgpu_driver_init (void **handle, int no_exit,
                   int argc, char *argv[], int *next)
 {
   struct vgpu_display *d;
+  struct vgpu_parse_ctx ctx;
   int pos = 1;
   error_t err;
-
-  err = argp_parse (&vgpu_driver_argp, argc, argv,
-                    ARGP_IN_ORDER | ARGP_NO_EXIT | ARGP_SILENT, 0, &pos);
-  *next += pos - 1;
-  /* Tolerate EINVAL exactly like vga.c: the framework passes the rest
-     of the console command line (starting with the next driver's -d),
-     which is not ours to parse.  Our own --font/--device options, when
-     present before that point, have already been consumed. */
-  if (err && err != EINVAL)
-    {
-      if (!no_exit)
-        exit (1);
-      return err;
-    }
 
   d = calloc (1, sizeof *d);
   if (!d)
@@ -624,6 +623,24 @@ vgpu_driver_init (void **handle, int no_exit,
       free (d);
       return ENOMEM;
     }
+  ctx.d = d;
+  ctx.pos = &pos;
+  err = argp_parse (&vgpu_driver_argp, argc, argv,
+                    ARGP_IN_ORDER | ARGP_NO_EXIT | ARGP_SILENT, 0, &ctx);
+  *next += pos - 1;
+  /* Tolerate EINVAL exactly like vga.c: the framework passes the rest
+     of the console command line (starting with the next driver's -d),
+     which is not ours to parse.  Our own --font/--device options, when
+     present before that point, have already been consumed. */
+  if (err && err != EINVAL)
+    {
+      free (d->gpu);
+      free (d);
+      if (!no_exit)
+        exit (1);
+      return err;
+    }
+
   *handle = d;
   return 0;
 }
@@ -639,12 +656,15 @@ vgpu_driver_start (void *handle)
      contract (init must not allocate hardware resources).  Claim
      arbitration applies: EBUSY surfaces as a module load failure,
      leaving the incumbent driver untouched. */
-  err = vgpu_dev_init (d->gpu, opt_device_slot);
+  err = vgpu_dev_init (d->gpu, d->opt_device_slot);
   if (err)
     {
       fprintf (stderr, "virtio-gpu-console: device init failed: %s\n",
                strerror (err));
-      return err;
+      /* Route through fail_device (not a bare return): it frees the
+         handle, and its teardown/quiesce are no-ops on a device that
+         never came up (flags clear, irq never installed). */
+      goto fail_device;
     }
   err = vgpu_dev_get_display_info (d->gpu);
   if (err)
@@ -661,7 +681,7 @@ vgpu_driver_start (void *handle)
       goto fail_device;
     }
 
-  font_file = fopen (opt_font_file ?: VGPU_FONT_FILE, "r");
+  font_file = fopen (d->opt_font_file ?: VGPU_FONT_FILE, "r");
   if (!font_file)
     {
       err = errno ?: ENOSYS;
@@ -718,6 +738,13 @@ fail_font:
 fail_device:
   vgpu_dev_teardown_resource (d->gpu);
   vgpu_dev_quiesce (d->gpu);
+  /* The framework does not call fini() after a failed start()
+     (driver_add frees the driver record and dlcloses), so free the
+     handle here rather than leaking it per failed load attempt.
+     DMA allocations are not freed (see virtio-gpu.h lifetime note):
+     the device is quiesced above, and the kernel reclaims them. */
+  free (d->gpu);
+  free (d);
   return err;
 }
 

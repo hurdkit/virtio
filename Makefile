@@ -34,6 +34,8 @@ all: $(VIRTIO_BUILD_DIR)/virtio-9p $(VIRTIO_BUILD_DIR)/virtio-balloon \
      $(VIRTIO_BUILD_DIR)/virtio-blk $(VIRTIO_BUILD_DIR)/vblk-client \
      $(VIRTIO_BUILD_DIR)/virtio-net $(VIRTIO_BUILD_DIR)/vnet-client \
      $(VIRTIO_BUILD_DIR)/virtio-gpu $(VIRTIO_BUILD_DIR)/virtio-gpu-console.so \
+     $(VIRTIO_BUILD_DIR)/virtio-input \
+     $(VIRTIO_BUILD_DIR)/virtio-input-console.so \
      $(VIRTIO_BUILD_DIR)/virtio-modern-test
 
 # The transport core is shared by all drivers; the 9p translator adds the
@@ -78,6 +80,15 @@ OBJSBLK_STATIC_EXTRA = $(O)virtio-blk-machdev.o
 # same substrate eth-multiplexer uses.
 OBJSGPU = $(O)virtio-gpu.o $(O)virtio-gpu-dev.o $(O)virtio-gpu-fb.o \
           $(foreach obj,$(TRANSPORT),$(O)$(obj))
+OBJSINPUT = $(O)virtio-input.o $(O)virtio-input-dev.o \
+          $(O)virtio-input-map.o \
+          $(foreach obj,$(TRANSPORT),$(O)$(obj))
+# Phase 2 console-client input module: PIC objects (same shape as the
+# gpu console module: -fPIC separate from the harness objects, Hurd
+# tree console-client headers for driver.h/input.h).
+OBJSINPUT_CONSOLE = $(O)virtio-input-hurd_pic.o $(O)virtio-input-dev_pic.o \
+          $(O)virtio-input-map_pic.o $(O)virtio-pci_pic.o \
+          $(O)virtio-pci-modern_pic.o $(O)virtio-queue_pic.o
 # Stage B console-client module: loadable shared object the console
 # client dlopen()s by driver name "virtio_gpu".  It links the same
 # device engine as the harness binary plus the Hurd tree's BDF parser
@@ -144,6 +155,10 @@ $(VIRTIO_BUILD_DIR)/virtio-gpu: $(OBJSGPU)
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) $^ -o $@ $(LDFLAGS) -pthread $(foreach LIB,$(LIBS_DAEMON),-l$(LIB))
 
+$(VIRTIO_BUILD_DIR)/virtio-input: $(OBJSINPUT)
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) $^ -o $@ $(LDFLAGS) -pthread $(foreach LIB,$(LIBS_DAEMON),-l$(LIB))
+
 # Console-client loadable module.  PIC objects (-fPIC) separate from
 # the executable objects so the harness binary and the .so never share
 # an object built for the other link model.  The bdf parser and the
@@ -194,6 +209,26 @@ $(VIRTIO_BUILD_DIR)/virtio-gpu-console.so: $(OBJSGPU_CONSOLE) virtio-gpu-console
 	@mkdir -p $(dir $@)
 	$(CC) -shared -Wl,-soname,virtio_gpu.so.$(HURD_VERSION_SUFFIX) \
 	    -Wl,--version-script=virtio-gpu-console.map $(OBJSGPU_CONSOLE) -o $@ $(LDFLAGS) \
+	    -pthread $(foreach LIB,$(LIBS_DAEMON),-l$(LIB))
+
+# virtio-input console module (Phase 2): same PIC/version-script
+# shape as the gpu module, soname virtio_input.so.<suffix>.
+$(O)virtio-input-hurd_pic.o: virtio-input-hurd.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -D_GNU_SOURCE -fPIC -I$(HURD_SRC)/console-client -c $< -o $@
+
+$(O)virtio-input-dev_pic.o: virtio-input-dev.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -D_GNU_SOURCE -fPIC -c $< -o $@
+
+$(O)virtio-input-map_pic.o: virtio-input-map.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -D_GNU_SOURCE -fPIC -c $< -o $@
+
+$(VIRTIO_BUILD_DIR)/virtio-input-console.so: $(OBJSINPUT_CONSOLE) virtio-input-console.map
+	@mkdir -p $(dir $@)
+	$(CC) -shared -Wl,-soname,virtio_input.so.$(HURD_VERSION_SUFFIX) \
+	    -Wl,--version-script=virtio-input-console.map $(OBJSINPUT_CONSOLE) -o $@ $(LDFLAGS) \
 	    -pthread $(foreach LIB,$(LIBS_DAEMON),-l$(LIB))
 
 $(VIRTIO_BUILD_DIR)/vblk-client: $(O)vblk-client.o
