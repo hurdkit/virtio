@@ -1,0 +1,6 @@
+{
+  global:
+    driver_virtio_gpu_ops;
+  local:
+    *;
+};

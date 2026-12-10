@@ -33,6 +33,7 @@ override CFLAGS += $(VIRTIO_MSIX_CPPFLAGS)
 all: $(VIRTIO_BUILD_DIR)/virtio-9p $(VIRTIO_BUILD_DIR)/virtio-balloon \
      $(VIRTIO_BUILD_DIR)/virtio-blk $(VIRTIO_BUILD_DIR)/vblk-client \
      $(VIRTIO_BUILD_DIR)/virtio-net $(VIRTIO_BUILD_DIR)/vnet-client \
+     $(VIRTIO_BUILD_DIR)/virtio-gpu $(VIRTIO_BUILD_DIR)/virtio-gpu-console.so \
      $(VIRTIO_BUILD_DIR)/virtio-modern-test
 
 # The transport core is shared by all drivers; the 9p translator adds the
@@ -75,6 +76,17 @@ OBJSBLK_STATIC_EXTRA = $(O)virtio-blk-machdev.o
 # Mach device translator (`--serve`), and it compiles in the pinned Hurd
 # tree's libbpf (bpf_impl.c + queue.c) for real filter evaluation, the
 # same substrate eth-multiplexer uses.
+OBJSGPU = $(O)virtio-gpu.o $(O)virtio-gpu-dev.o $(O)virtio-gpu-fb.o \
+          $(foreach obj,$(TRANSPORT),$(O)$(obj))
+# Stage B console-client module: loadable shared object the console
+# client dlopen()s by driver name "virtio_gpu".  It links the same
+# device engine as the harness binary plus the Hurd tree's BDF parser
+# (bdf.c, source of glyphs, same font fb.c uses) and resolves
+# driver_add_display/driver_remove_display from the console binary
+# (-Wl,-E exported symbols) at dlopen time, so no libdaemon link here.
+OBJSGPU_CONSOLE = $(O)virtio-gpu-console_pic.o $(O)virtio-gpu-dev_pic.o \
+          $(O)bdf_pic.o $(O)virtio-pci_pic.o $(O)virtio-pci-modern_pic.o \
+          $(O)virtio-queue_pic.o
 OBJSNET = $(O)virtio-net.o $(O)virtio-net-dev.o $(O)virtio-net-buf.o \
           $(O)virtio-net-hurd.o $(O)virtio-net-serve.o \
           $(O)vnetDeviceServer.o $(O)vnetNotifyServer.o \
@@ -127,6 +139,62 @@ $(VIRTIO_BUILD_DIR)/virtio-blk: $(OBJSBLK)
 $(VIRTIO_BUILD_DIR)/virtio-net: $(OBJSNET)
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) $^ -o $@ $(LDFLAGS) -pthread $(foreach LIB,$(LIBS_BLK),-l$(LIB))
+
+$(VIRTIO_BUILD_DIR)/virtio-gpu: $(OBJSGPU)
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) $^ -o $@ $(LDFLAGS) -pthread $(foreach LIB,$(LIBS_DAEMON),-l$(LIB))
+
+# Console-client loadable module.  PIC objects (-fPIC) separate from
+# the executable objects so the harness binary and the .so never share
+# an object built for the other link model.  The bdf parser and the
+# console-client headers (display.h/driver.h/bdf.h) come from the
+# pinned Hurd tree, matching how virtio-net compiles libbpf.
+$(O)virtio-gpu-console_pic.o: virtio-gpu-console.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -D_GNU_SOURCE -fPIC -I$(HURD_SRC)/console-client -c $< -o $@
+
+$(O)virtio-gpu-dev_pic.o: virtio-gpu-dev.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -D_GNU_SOURCE -fPIC -c $< -o $@
+
+$(O)bdf_pic.o: $(HURD_SRC)/console-client/bdf.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -D_GNU_SOURCE -fPIC -I$(HURD_SRC)/console-client -c $< -o $@
+
+# PIC transport objects for the module link (same sources, -fPIC).
+$(O)virtio-pci_pic.o: virtio-pci.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -D_GNU_SOURCE -fPIC -c $< -o $@
+
+$(O)virtio-pci-modern_pic.o: virtio-pci-modern.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -D_GNU_SOURCE -fPIC -c $< -o $@
+
+$(O)virtio-queue_pic.o: virtio-queue.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -D_GNU_SOURCE -fPIC -c $< -o $@
+
+# Console module soname suffix must match the guest console binary's
+# CONSOLE_SONAME_SUFFIX (".so.$(hurd-version)", hurd-version := 0.3
+# hardcoded in the pinned Hurd config.make, deliberately decoupled
+# from PACKAGE_VERSION).  Derive it from the toolchain build tree's
+# generated config.make when present; fall back to the pinned 0.3.
+HURD_VERSION_SUFFIX := $(shell sed -n 's/^hurd-version := //p' \
+    $(abspath $(dir $(lastword $(MAKEFILE_LIST))))/../hurdkit-5/build/hurd-servers/config.make 2>/dev/null)
+ifeq ($(HURD_VERSION_SUFFIX),)
+HURD_VERSION_SUFFIX := 0.3
+endif
+
+# The version script hides every symbol except the framework entry
+# point (driver_virtio_gpu_ops): the module links its own copies of
+# the transport engine and BDF parser, and exporting them would let
+# them interpose same-named symbols in the console process (e.g. the
+# vga module's bdf_*).
+$(VIRTIO_BUILD_DIR)/virtio-gpu-console.so: $(OBJSGPU_CONSOLE) virtio-gpu-console.map
+	@mkdir -p $(dir $@)
+	$(CC) -shared -Wl,-soname,virtio_gpu.so.$(HURD_VERSION_SUFFIX) \
+	    -Wl,--version-script=virtio-gpu-console.map $(OBJSGPU_CONSOLE) -o $@ $(LDFLAGS) \
+	    -pthread $(foreach LIB,$(LIBS_DAEMON),-l$(LIB))
 
 $(VIRTIO_BUILD_DIR)/vblk-client: $(O)vblk-client.o
 	@mkdir -p $(dir $@)

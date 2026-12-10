@@ -16,6 +16,8 @@ vnetNotifyServer.c
 vnet-notify_S.h
 virtio-net
 vnet-client
+virtio-gpu
+virtio-gpu-console.so
 .mode-stamp
 legacy/
 device-legacy.defs*
