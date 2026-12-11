@@ -24,3 +24,13 @@ virtio-input-console.so
 legacy/
 device-legacy.defs*
 virtio-modern-test
+virtio-serial
+vser-client
+vserDeviceServer.c
+vser-device_S.h
+vserNotifyServer.c
+vser-notify_S.h
+vserDeviceRequestServer.c
+vser-device-request_S.h
+vserDeviceReply.c
+vser-device-reply_S.h

@@ -88,7 +88,22 @@ virtio_serve_demuxer (mach_msg_header_t *inp, mach_msg_header_t *outp)
   /* device_open must beat trivfs_demuxer: both demux the same node
      port, and the file port would otherwise answer with a file error
      instead of reaching ds_device_open (devnode demuxer ordering).  */
-  if ((routine = serve_ops->server_routine (inp)) ||
+  if (serve_ops->server_dispatch)
+    {
+      if (serve_ops->server_dispatch (inp, outp))
+        return TRUE;
+      /* Fall through to trivfs only when the hook declined without
+         handling (notify/trivfs messages).  A request handler that
+         already replied returns TRUE from the hook, so this path
+         never double-sends. */
+      if (!(routine = NULL, trivfs_demuxer (inp, outp)))
+        return FALSE;
+      if (routine)
+        (*routine) (inp, outp);
+      return TRUE;
+    }
+  if ((serve_ops->server_routine
+       && (routine = serve_ops->server_routine (inp))) ||
       (routine = NULL, trivfs_demuxer (inp, outp)))
     {
       if (routine)

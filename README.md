@@ -20,6 +20,15 @@ probing and owning its own PCI device:
   device (`0x1af4:0x1000`) and exposes the Mach `device_open` interface
   (write/get_status/set_status/set_filter), with the intent that pfinet or
   lwip can attach to it like an eth-multiplexer port.
+- `virtio-serial` drives QEMU's virtio-serial PCI device
+  (`0x1af4:0x1003` transitional / `0x1af4:0x1043` modern): the control
+  handshake (PORT_ADD/READY/NAME/OPEN/CONSOLE_PORT), per-port byte
+  streams, and a `--serve` Mach device translator whose
+  `device_open` name selects the port.  It is the only driver here
+  with both transport forms (`--transport=auto` keeps its normal
+  legacy-first meaning).  At most three ports are bound (control
+  pair + three port pairs fit the shared eight-queue ceiling); a
+  device advertising more is bound truncated and reported.
 
 ## How it works
 
@@ -498,6 +507,46 @@ message always targets CPU 0's LAPIC, so SMP balancing is not handled;
 a dying driver cannot mask its table entry from the kernel side — only
 stop dispatching locally — so teardown always disables MSI-X from the
 driver before dropping the handler.
+
+## virtio-serial usage
+
+On the host, start QEMU with the device (both forms work; the
+transitional form is the pc default):
+
+```
+-chardev socket,id=ser0,path=/tmp/ser0.sock,server=on,wait=off
+-chardev socket,id=ser1,path=/tmp/ser1.sock,server=on,wait=off
+-device virtio-serial-pci,max_ports=3,id=vser0
+-device virtconsole,bus=vser0.0,chardev=ser0
+-device virtserialport,bus=vser0.0,chardev=ser1,name=org.hurd.serial
+```
+
+`-device virtio-serial-pci-non-transitional,max_ports=3` selects the
+modern form.  `max_ports` bounds the queue count (the QEMU default
+of 31 advertises 64 queues; the driver binds at most three ports
+and reports the truncation).  The host peer connects to each socket
+chardev (e.g. a small python unix-socket script); the chardev must
+be connected for host-to-guest data to flow.
+
+In the guest:
+
+```
+# /hurd/virtio-serial --selftest --wait 6 --echo
+# settrans -c /tmp/vser0 /hurd/virtio-serial --serve
+# vser-client /tmp/vser0 {status,write,read,echo,check} [NAME ...]
+```
+
+Options mirror the other harnesses: `--device=SLOT`,
+`--transport=auto|legacy|modern`, `--selftest`, `--status`
+(observer), `--hold`, `--force`, `--echo` (with selftest/hold),
+`--wait SEC`, `--verbose`.  `--serve` names are the port's
+PORT_NAME, a synthetic `virtio-serial<N>`, a decimal id, or `""`
+for port 0; unknown names refuse with `D_NO_SUCH_DEVICE`.
+Write-only opens are accepted (serial is symmetric, unlike
+blk/net); `TTY_MODEM` carrier reports the host peer's open state
+for `term -T device` consumers.  `term`/console integration is
+downstream scope (plan Phase 4), not part of this driver.
+
 
 ## Contributing
 

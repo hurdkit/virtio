@@ -36,6 +36,7 @@ all: $(VIRTIO_BUILD_DIR)/virtio-9p $(VIRTIO_BUILD_DIR)/virtio-balloon \
      $(VIRTIO_BUILD_DIR)/virtio-gpu $(VIRTIO_BUILD_DIR)/virtio-gpu-console.so \
      $(VIRTIO_BUILD_DIR)/virtio-input \
      $(VIRTIO_BUILD_DIR)/virtio-input-console.so \
+     $(VIRTIO_BUILD_DIR)/virtio-serial $(VIRTIO_BUILD_DIR)/vser-client \
      $(VIRTIO_BUILD_DIR)/virtio-modern-test
 
 # The transport core is shared by all drivers; the 9p translator adds the
@@ -104,6 +105,16 @@ OBJSNET = $(O)virtio-net.o $(O)virtio-net-dev.o $(O)virtio-net-buf.o \
           $(O)bpf_impl.o $(O)queue.o $(O)virtio-pool.o $(O)virtio-serve.o \
           $(foreach obj,$(TRANSPORT),$(O)$(obj))
 
+# virtio-serial links the trivfs/ports stack too: the binary doubles as
+# the Mach device translator (`--serve`), publishing every port of one
+# PCI function behind one rendezvous node (device_open name selects
+# the port).  MIG servers carry vser-prefixed names like net's.
+OBJSER = $(O)virtio-serial.o $(O)virtio-serial-dev.o \
+         $(O)virtio-serial-hurd.o $(O)virtio-serial-serve.o \
+         $(O)vserDeviceServer.o $(O)vserDeviceRequestServer.o \
+         $(O)vserDeviceReply.o $(O)vserNotifyServer.o $(O)virtio-serve.o \
+         $(foreach obj,$(TRANSPORT),$(O)$(obj))
+
 # MIG server stubs, generated the way the Hurd tree's Makeconf does it
 # (cpp pass with -DSERVERPREFIX=S_, then `mig -ccat -subrprefix __`).
 # The device stubs come from the cross prefix's gnumach headers, so the
@@ -158,6 +169,10 @@ $(VIRTIO_BUILD_DIR)/virtio-gpu: $(OBJSGPU)
 $(VIRTIO_BUILD_DIR)/virtio-input: $(OBJSINPUT)
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) $^ -o $@ $(LDFLAGS) -pthread $(foreach LIB,$(LIBS_DAEMON),-l$(LIB))
+
+$(VIRTIO_BUILD_DIR)/virtio-serial: $(OBJSER)
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) $^ -o $@ $(LDFLAGS) -pthread $(foreach LIB,$(LIBS_BLK),-l$(LIB))
 
 # Console-client loadable module.  PIC objects (-fPIC) separate from
 # the executable objects so the harness binary and the .so never share
@@ -248,6 +263,10 @@ $(VIRTIO_BUILD_DIR)/vnet-client: $(O)vnet-client.o
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) $^ -o $@ $(LDFLAGS) $(foreach LIB,$(LIBS_VNET_CLIENT),-l$(LIB))
 
+$(VIRTIO_BUILD_DIR)/vser-client: $(O)vser-client.o
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) $^ -o $@ $(LDFLAGS) $(foreach LIB,$(LIBS_VNET_CLIENT),-l$(LIB))
+
 # device.defs (subsystem 2800) carries device_open_new only under
 # DEVICE_ENABLE_DEVICE_OPEN_NEW; with it, ds_device_open_new is
 # generated and aliased in virtio-blk-serve.c, matching the
@@ -299,6 +318,60 @@ $(O)vnetNotifyServer.c $(O)vnet-notify_S.h: $(O)vnet-notify.sdefsi
 	@mkdir -p $(dir $@)
 	$(MIG) $(MIGCOMFLAGS) -sheader $(O)vnet-notify_S.h \
 	    -server $(O)vnetNotifyServer.c -user /dev/null -header /dev/null $<
+
+# The serial server needs its own mutation file (different per-binary
+# imports than blk/net), so its defs pass mirrors the net one with
+# -imacros vser-mutate.h and vser-prefixed outputs.
+MIGCPPFLAGS_SER = -I$(HURD_INCLUDE) -imacros vser-mutate.h \
+                  -DMACH_PAYLOAD_TO_PORT=ports_payload_get_name
+DEFS_CPPFLAGS_SER = $(MIGCPPFLAGS_SER) -DDEVICE_ENABLE_DEVICE_OPEN_NEW \
+                    -DHURD_SERVER=1 -DSERVERPREFIX=S_
+
+$(O)vser-device.sdefsi: $(DEVICE_DEFS) vser-mutate.h
+	@mkdir -p $(dir $@)
+	$(MIG_CPP) $(DEFS_CPPFLAGS_SER) -MD -MF $@.d $< -o $@
+
+$(O)vserDeviceServer.c $(O)vser-device_S.h: $(O)vser-device.sdefsi
+	@mkdir -p $(dir $@)
+	$(MIG) $(MIGCOMFLAGS) -sheader $(O)vser-device_S.h \
+	    -server $(O)vserDeviceServer.c -user /dev/null -header /dev/null $<
+
+$(O)vser-notify.sdefsi: $(HURD_INCLUDE)/mach/notify.defs
+	@mkdir -p $(dir $@)
+	$(MIG_CPP) $(DEFS_CPPFLAGS_SER) -MD -MF $@.d $< -o $@
+
+$(O)vserNotifyServer.c $(O)vser-notify_S.h: $(O)vser-notify.sdefsi
+	@mkdir -p $(dir $@)
+	$(MIG) $(MIGCOMFLAGS) -sheader $(O)vser-notify_S.h \
+	    -server $(O)vserNotifyServer.c -user /dev/null -header /dev/null $<
+
+# The async request side (subsystem 2800, device_request.defs) that
+# term devio uses: same mutations/dealloc discipline as the device
+# server.  Replies are sent with the device_reply user stubs
+# generated from device_reply.defs (vserReplyServer-side client
+# header); the server handlers live in virtio-serial-serve.c.
+$(O)vser-device-request.sdefsi: $(HURD_INCLUDE)/device/device_request.defs vser-mutate.h
+	@mkdir -p $(dir $@)
+	$(MIG_CPP) $(DEFS_CPPFLAGS_SER) -MD -MF $@.d $< -o $@
+
+$(O)vserDeviceRequestServer.c $(O)vser-device-request_S.h: $(O)vser-device-request.sdefsi
+	@mkdir -p $(dir $@)
+	$(MIG) $(MIGCOMFLAGS) -sheader $(O)vser-device-request_S.h \
+	    -server $(O)vserDeviceRequestServer.c -user /dev/null -header /dev/null $<
+
+$(O)vser-device-reply.sdefsi: $(HURD_INCLUDE)/device/device_reply.defs vser-mutate.h
+	@mkdir -p $(dir $@)
+	$(MIG_CPP) $(MIGCPPFLAGS_SER) -DHURD_SERVER=1 -DSERVERPREFIX=S_ \
+	    -MD -MF $@.d $< -o $@
+	@sed -i '/^userprefix/d' $@
+
+$(O)vserDeviceReply.o: override CFLAGS += -I. -I$(HURD_SRC) $(O_INCLUDE)
+
+$(O)vserDeviceReply.c $(O)vser-device-reply_S.h: $(O)vser-device-reply.sdefsi
+	@mkdir -p $(dir $@)
+	$(MIG) $(MIGCOMFLAGS) -header $(O)vser-device-reply_S.h \
+	    -server /dev/null -user $(O)vserDeviceReply.c \
+	    -sheader /dev/null $<
 
 # A legacy-only translator build generates its device server from a
 # filtered copy of the current defs.  The filter removes only the two
@@ -354,6 +427,13 @@ $(O)virtio-net-serve.o $(O)vnetDeviceServer.o $(O)vnetNotifyServer.o: \
 $(O)vnetDeviceServer.o $(O)vnetNotifyServer.o $(O)virtio-net-serve.o: \
     virtio-net-serve.h
 $(O)virtio-net-serve.o: $(O)vnet-device_S.h $(O)vnet-notify_S.h
+$(O)vserDeviceServer.o $(O)vserDeviceRequestServer.o \
+$(O)vserNotifyServer.o $(O)virtio-serial-serve.o: virtio-serial-serve.h
+$(O)virtio-serial-serve.o: $(O)vser-device_S.h $(O)vser-notify_S.h \
+    $(O)vser-device-request_S.h $(O)vser-device-reply_S.h
+$(O)vserDeviceServer.o $(O)vserDeviceRequestServer.o \
+$(O)vserNotifyServer.o $(O)virtio-serial-serve.o: \
+    override CFLAGS += -I. -I$(HURD_SRC) $(O_INCLUDE)
 
 # Every object that reads the Hurd source tree checks for it first, so
 # a wrong HURD_SRC fails with a message that names the variable instead
@@ -361,7 +441,9 @@ $(O)virtio-net-serve.o: $(O)vnet-device_S.h $(O)vnet-notify_S.h
 HURD_SRC_OBJS = $(O)deviceServer.o $(O)notifyServer.o $(O)virtio-blk-serve.o \
     $(O)virtio-serve.o $(O)vnetDeviceServer.o $(O)vnetNotifyServer.o \
     $(O)virtio-net.o $(O)virtio-net-dev.o $(O)virtio-net-buf.o \
-    $(O)virtio-net-hurd.o $(O)virtio-net-serve.o $(O)bpf_impl.o $(O)queue.o
+    $(O)virtio-net-hurd.o $(O)virtio-net-serve.o $(O)bpf_impl.o $(O)queue.o \
+    $(O)vserDeviceServer.o $(O)vserDeviceRequestServer.o \
+    $(O)vserNotifyServer.o $(O)virtio-serial-serve.o
 $(HURD_SRC_OBJS): | check-hurd-src
 check-hurd-src:
 	@test -f '$(HURD_SRC)/libports/mig-decls.h' || { \
@@ -406,18 +488,22 @@ $(O).mode-stamp: Makefile
 	@mkdir -p $(dir $@)
 	@echo '$(VIRTIO_MSIX)' > $@.tmp
 	@if ! cmp -s $@.tmp $@ 2>/dev/null; then mv $@.tmp $@; else rm -f $@.tmp; fi
-$(OBJS9P) $(OBJSBAL) $(OBJSBLK) $(OBJSBLK_STATIC_EXTRA) $(OBJSNET) \
+$(OBJS9P) $(OBJSBAL) $(OBJSBLK) $(OBJSBLK_STATIC_EXTRA) $(OBJSNET) $(OBJSER) \
     $(O)bpf_impl.o $(O)queue.o: $(O).mode-stamp
 
 clean:
 	rm -f $(OBJS9P) $(OBJSBAL) $(OBJSBLK) $(OBJSBLK_STATIC_EXTRA) \
-	    $(OBJSNET) virtio-pool.o virtio-9p \
+	    $(OBJSNET) $(OBJSER) virtio-pool.o virtio-9p \
 	    virtio-balloon virtio-blk vblk-client vblk-client.o virtio-net \
 	    vnet-client vnet-client.o legacy/vblk-client legacy/vnet-client \
+	    virtio-serial vser-client vser-client.o \
+	    legacy/virtio-serial legacy/vser-client \
 	    device.sdefsi* deviceServer.c device_S.h notify.sdefsi* \
 	    notifyServer.c notify_S.h vnet-device.sdefsi* vnetDeviceServer.c \
 	    vnet-device_S.h vnet-notify.sdefsi* vnetNotifyServer.c \
-	    vnet-notify_S.h .mode-stamp bpf_impl.o queue.o
+	    vnet-notify_S.h vser-device.sdefsi* vserDeviceServer.c \
+	    vser-device_S.h vser-notify.sdefsi* vserNotifyServer.c \
+	    vser-notify_S.h .mode-stamp bpf_impl.o queue.o
 	rm -rf legacy device-legacy.defs
 
 .PHONY: clean all check-hurd-src

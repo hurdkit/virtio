@@ -43,6 +43,17 @@ struct virtio_serve_ops
      tables in the generated _S.h headers, so the shared demuxer reaches
      them through this hook).  NULL means "not one of our subsystems".  */
   mig_routine_t (*server_routine) (mach_msg_header_t *inp);
+  /* Full dispatch hook (serial only): when set, the demuxer calls
+     it with (inp, outp) and it returns TRUE when it handled the
+     message (including the FALSE-return request case, where the
+     handler already sent its device_reply and no mig RetCode reply
+     must follow).  NULL keeps the legacy peek-then-call path blk
+     and net use.  Serial needs it because device_request and
+     device share subsystem 2800 ids: routing must inspect the
+     reply-port type before choosing a table, and request handlers
+     must suppress the generated RetCode reply. */
+  int (*server_dispatch) (mach_msg_header_t *inp,
+                          mach_msg_header_t *outp);
   /* Full per-device open: handle init, mode policy, registration.
      Called with the port allocated and its name tail filled in;
      returns the D_* error to answer with (the scaffold destroys the

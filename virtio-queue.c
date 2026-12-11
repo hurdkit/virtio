@@ -499,6 +499,40 @@ virtio_queue_wait_progress (struct virtio_queue *q, uint16_t token,
   return 0;
 }
 
+error_t
+virtio_queue_wait_progress_ms (struct virtio_queue *q, uint16_t token,
+                               int timeout_ms)
+{
+  struct timespec deadline;
+  int werr;
+
+  if (timeout_ms < 0)
+    timeout_ms = 0;
+  clock_gettime (CLOCK_REALTIME, &deadline);
+  deadline.tv_sec += timeout_ms / 1000;
+  deadline.tv_nsec += (timeout_ms % 1000) * 1000 * 1000;
+  if (deadline.tv_nsec >= 1000000000L)
+    {
+      deadline.tv_sec += 1;
+      deadline.tv_nsec -= 1000000000L;
+    }
+
+  pthread_mutex_lock (&q->lock);
+  /* Same predicate discipline as virtio_queue_wait_progress: the
+     used index is the condition, wakeups without progress loop. */
+  while (virtio_idx_acquire (q->used_idx) == token)
+    {
+      werr = pthread_cond_timedwait (&q->cv, &q->lock, &deadline);
+      if (werr != 0)
+        {
+          pthread_mutex_unlock (&q->lock);
+          return ETIMEDOUT;
+        }
+    }
+  pthread_mutex_unlock (&q->lock);
+  return 0;
+}
+
 /* Runs on irqhelp's own thread.  In INTx mode the ISR read is the
    device-level ack and the ownership check in one: zero means another
    device on this shared line asserted it and nothing must be touched.

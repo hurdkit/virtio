@@ -199,6 +199,14 @@ int virtio_queue_poll_used (const struct virtio_queue *, uint16_t token);
    on observed progress, ETIMEDOUT.  */
 error_t virtio_queue_wait_progress (struct virtio_queue *, uint16_t token,
                                     int timeout_sec);
+/* Millisecond-slice form of virtio_queue_wait_progress, for a
+   consumer thread that owns several queues and must bound any one
+   queue's wait so the others (whose interrupts land on their own
+   condvars) are re-polled promptly.  Same discipline: arm with
+   enable_used_cb_prepare, poll, then wait here.  TIMEOUT_MS == 0 is
+   a single predicate check.  Returns 0 on progress, ETIMEDOUT. */
+error_t virtio_queue_wait_progress_ms (struct virtio_queue *,
+                                       uint16_t token, int timeout_ms);
 
 
 /* Install/remove the interrupt handler (libirqhelp).  MSI-X is tried
