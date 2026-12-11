@@ -37,6 +37,7 @@ all: $(VIRTIO_BUILD_DIR)/virtio-9p $(VIRTIO_BUILD_DIR)/virtio-balloon \
      $(VIRTIO_BUILD_DIR)/virtio-input \
      $(VIRTIO_BUILD_DIR)/virtio-input-console.so \
      $(VIRTIO_BUILD_DIR)/virtio-serial $(VIRTIO_BUILD_DIR)/vser-client \
+     $(VIRTIO_BUILD_DIR)/virtio-vsock $(VIRTIO_BUILD_DIR)/vvsock-client \
      $(VIRTIO_BUILD_DIR)/virtio-modern-test
 
 # The transport core is shared by all drivers; the 9p translator adds the
@@ -79,6 +80,11 @@ OBJSBLK_STATIC_EXTRA = $(O)virtio-blk-machdev.o
 # Mach device translator (`--serve`), and it compiles in the pinned Hurd
 # tree's libbpf (bpf_impl.c + queue.c) for real filter evaluation, the
 # same substrate eth-multiplexer uses.
+# virtio-vsock is a lean daemon (no trivfs/ports stack): the harness
+# binary and the Phase 2 Unix-socket proxy share one engine.
+OBJSVSOCK = $(O)virtio-vsock.o $(O)virtio-vsock-dev.o \
+          $(O)virtio-vsock-proxy.o \
+          $(foreach obj,$(TRANSPORT),$(O)$(obj))
 OBJSGPU = $(O)virtio-gpu.o $(O)virtio-gpu-dev.o $(O)virtio-gpu-fb.o \
           $(foreach obj,$(TRANSPORT),$(O)$(obj))
 OBJSINPUT = $(O)virtio-input.o $(O)virtio-input-dev.o \
@@ -173,6 +179,14 @@ $(VIRTIO_BUILD_DIR)/virtio-input: $(OBJSINPUT)
 $(VIRTIO_BUILD_DIR)/virtio-serial: $(OBJSER)
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) $^ -o $@ $(LDFLAGS) -pthread $(foreach LIB,$(LIBS_BLK),-l$(LIB))
+
+$(VIRTIO_BUILD_DIR)/virtio-vsock: $(OBJSVSOCK)
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) $^ -o $@ $(LDFLAGS) -pthread $(foreach LIB,$(LIBS_DAEMON),-l$(LIB))
+
+$(VIRTIO_BUILD_DIR)/vvsock-client: $(O)vvsock-client.o
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) $^ -o $@ $(LDFLAGS) -pthread $(foreach LIB,$(LIBS_DAEMON),-l$(LIB))
 
 # Console-client loadable module.  PIC objects (-fPIC) separate from
 # the executable objects so the harness binary and the .so never share
@@ -488,7 +502,7 @@ $(O).mode-stamp: Makefile
 	@mkdir -p $(dir $@)
 	@echo '$(VIRTIO_MSIX)' > $@.tmp
 	@if ! cmp -s $@.tmp $@ 2>/dev/null; then mv $@.tmp $@; else rm -f $@.tmp; fi
-$(OBJS9P) $(OBJSBAL) $(OBJSBLK) $(OBJSBLK_STATIC_EXTRA) $(OBJSNET) $(OBJSER) \
+$(OBJS9P) $(OBJSBAL) $(OBJSBLK) $(OBJSBLK_STATIC_EXTRA) $(OBJSNET) $(OBJSER) $(OBJSVSOCK) \
     $(O)bpf_impl.o $(O)queue.o: $(O).mode-stamp
 
 clean:
@@ -497,7 +511,9 @@ clean:
 	    virtio-balloon virtio-blk vblk-client vblk-client.o virtio-net \
 	    vnet-client vnet-client.o legacy/vblk-client legacy/vnet-client \
 	    virtio-serial vser-client vser-client.o \
+	    virtio-vsock vvsock-client vvsock-client.o \
 	    legacy/virtio-serial legacy/vser-client \
+	    legacy/virtio-vsock legacy/vvsock-client \
 	    device.sdefsi* deviceServer.c device_S.h notify.sdefsi* \
 	    notifyServer.c notify_S.h vnet-device.sdefsi* vnetDeviceServer.c \
 	    vnet-device_S.h vnet-notify.sdefsi* vnetNotifyServer.c \

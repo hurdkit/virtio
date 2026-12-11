@@ -29,6 +29,13 @@ probing and owning its own PCI device:
   legacy-first meaning).  At most three ports are bound (control
   pair + three port pairs fit the shared eight-queue ceiling); a
   device advertising more is bound truncated and reported.
+- `virtio-vsock` drives QEMU's vhost-vsock PCI device
+  (`0x1af4:0x1053`, modern-only; no transitional form exists): the
+  connection/credit protocol (REQUEST/RESPONSE/RST, RW stream,
+  CREDIT_UPDATE flow control mirroring Linux `virtio_transport`)
+  plus a Phase 2 Unix-socket proxy endpoint (`--proxy PATH`: stock
+  `AF_LOCAL` clients reach the host with no new Hurd socket family;
+  native `AF_VSOCK` remains downstream scope).
 
 ## How it works
 
@@ -547,6 +554,39 @@ blk/net); `TTY_MODEM` carrier reports the host peer's open state
 for `term -T device` consumers.  `term`/console integration is
 downstream scope (plan Phase 4), not part of this driver.
 
+
+## virtio-vsock usage
+
+On the host, start QEMU with the kernel vhost backend (requires
+`/dev/vhost-vsock`; the device fails to realize without it, which
+presents guest-side as "no device"):
+
+```
+-device vhost-vsock-pci,id=vsock0,guest-cid=3
+```
+
+`guest-cid` must be > 2 (mandatory QEMU property).  The host peer
+is a stock Linux `AF_VSOCK` listener (python3 `socket(AF_VSOCK)`);
+no custom peer protocol is needed.
+
+In the guest:
+
+```
+# /hurd/virtio-vsock --selftest --port 9999 --bytes 262144
+# /hurd/virtio-vsock --proxy /tmp/virtio-vsock.sock --port 9999 [--listen]
+# vvsock-client --path /tmp/virtio-vsock.sock --bytes 131072
+```
+
+Options mirror the other harnesses: `--device=SLOT`,
+`--transport=auto|legacy|modern` (vsock is modern-only; legacy
+fails ENODEV), `--selftest`, `--status` (observer), `--hold`,
+`--force`, `--wait SEC`, `--port N` (host listener port, default
+9999), `--cid N` (default 2), `--bytes N` (soak size), `--timeout
+SEC`.  `--proxy` serves the Unix-socket endpoint; `--listen` also
+accepts host-initiated connects on `--port` (the QGA/agent shape).
+The proxy is not `AF_VSOCK`: guest clients use `AF_LOCAL` paths,
+and a native `/servers/socket/<n>` family server is downstream
+scope (plan M4).
 
 ## Contributing
 

@@ -34,3 +34,6 @@ vserDeviceRequestServer.c
 vser-device-request_S.h
 vserDeviceReply.c
 vser-device-reply_S.h
+virtio-vsock
+vvsock-client
+virtio-vsock-proxy
