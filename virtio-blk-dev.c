@@ -233,20 +233,12 @@ vblk_dev_freeze_writes (struct vblk_dev *d)
   pthread_mutex_unlock (&d->flush_lock);
 }
 
+/* Close the gate: new requests fail at the engine entry, a thread waiting
+   for a slot breaks out of its retry loop, and a wait for the device ends
+   the next time its VBLK_LATE_SEC pass.  The device is not touched.  */
 void
-vblk_dev_quiesce (struct vblk_dev *d)
+vblk_dev_stop_waiting (struct vblk_dev *d)
 {
-  struct timespec deadline;
-
-  /* Close the gate first: new requests fail at the engine entry, and
-     any thread still waiting for a slot breaks out of its retry loop.
-     In-flight requests are counted in d->inflight, so the pool must
-     not be freed until they leave — a waiter still asleep in
-     virtio_pool_wait_armed would touch freed slot tables, and a chain
-     still device-owned would DMA into freed memory.  Each waiter ends
-     at its own VBLK_TIMEOUT deadline, which the drain bound outlasts;
-     the device reset in virtio_irq_uninstall then stills any chain a
-     timeout left device-owned before the DMA goes.  */
   __atomic_store_n (&d->stopping, 1, __ATOMIC_SEQ_CST);
   /* Wake both sleep classes: queue waiters on reqq.cv and pool
      waiters (slot alloc and armed completion) on reqs.cv under
@@ -259,6 +251,23 @@ vblk_dev_quiesce (struct vblk_dev *d)
   pthread_mutex_lock (&d->reqs.lock);
   pthread_cond_broadcast (&d->reqs.cv);
   pthread_mutex_unlock (&d->reqs.lock);
+}
+
+void
+vblk_dev_quiesce (struct vblk_dev *d)
+{
+  struct timespec deadline;
+
+  /* Close the gate first.  In-flight requests are counted in
+     d->inflight, so the pool must not be freed until they leave — a
+     waiter still asleep in virtio_pool_wait_armed would touch freed
+     slot tables, and a chain still device-owned would DMA into freed
+     memory.  A waiter for the device goes on for as long as stopping is
+     clear; with it set, it gives up the next time VBLK_LATE_SEC pass
+     without its answer, which the drain bound outlasts.  The device
+     reset in virtio_irq_uninstall then stills any chain given up before
+     the DMA goes.  */
+  vblk_dev_stop_waiting (d);
 
   /* Drain, sealing the gate as soon as the count reaches zero: the
      seal CAS (inflight 0 -> -1) is the last gate action, attempted
@@ -266,8 +275,8 @@ vblk_dev_quiesce (struct vblk_dev *d)
      stopping are still counted here until the seal lands.  After the
      seal the entry CAS always fails, so the zero observed here cannot
      be overtaken by a late increment.  On deadline expiry the gate
-     stays unsealed and the device reset below stills any chain a
-     timeout left device-owned before the DMA goes.  */
+     stays unsealed and the device reset below stills any chain still
+     device-owned before the DMA goes.  */
   clock_gettime (CLOCK_REALTIME, &deadline);
   deadline.tv_sec += VBLK_DRAIN_TIMEOUT_SEC;
   for (;;)

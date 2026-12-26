@@ -183,6 +183,19 @@ error_t virtio_pool_wait_armed (struct virtio_slot_pool *p,
                                 int timeout_sec,
                                 struct virtio_used_elem *used);
 
+/* Asked by the waiter each time TIMEOUT_SEC passes without the slot's
+   completion, after one more look at the ring, with no lock held.  Nonzero
+   waits another TIMEOUT_SEC.  The waiter stays armed all along, so a
+   completion which lands meanwhile is kept for it.  */
+typedef int (*virtio_pool_late_fn) (void *arg);
+
+/* virtio_pool_wait_armed, which asks LATE (ARG) before it gives up.  */
+error_t virtio_pool_wait_armed_late (struct virtio_slot_pool *p,
+                                     struct virtio_queue *q, uint16_t slot,
+                                     int timeout_sec,
+                                     struct virtio_used_elem *used,
+                                     virtio_pool_late_fn late, void *arg);
+
 /* Arm and wait for SLOT's completion (opportunistic reap).  Returns 0
    on success and fills *USED, with the slot the caller's to free as for
    virtio_pool_wait_armed; ETIMEDOUT on timeout (slot stays in

@@ -123,6 +123,7 @@ static const struct virtio_serve_ops vblk_serve_ops =
   .handle_open = vblk_handle_open,
   .handle_close = vblk_handle_close,
   .quiesce = (void (*) (void *)) vblk_dev_quiesce,
+  .stop_waiting = (void (*) (void *)) vblk_dev_stop_waiting,
   .dead_name = NULL,
   /* The blk engine is concurrent-safe (pool locking, atomic stats,
      CAS teardown gate, flush barrier), so device RPCs run on the

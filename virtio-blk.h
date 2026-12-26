@@ -108,14 +108,11 @@
    fits 10 data chains, not 16 slots.  */
 #define VBLK_CHAIN_DESCS 3
 
-/* Per-request interrupt wait; the fallback for a lost interrupt, not the
-   normal completion path.  */
-#define VBLK_TIMEOUT 30
-
-/* Bound on waiting for a free request slot when every slot is checked
-   out: one chain timeout, after which the caller fails loudly instead
-   of spinning forever behind chains that may never complete.  */
-#define VBLK_SLOT_WAIT_SEC 30
+/* A wait for the device which has lasted this long is late: the waiter
+   looks at the ring, notifies the queue again, warns if it has not yet,
+   and goes on.  Only stopping the device ends it.  (A lost interrupt is
+   made good much sooner by the pool's collector.)  */
+#define VBLK_LATE_SEC 30
 
 /* Flush-barrier lag bound: generations are taken before the slot
    wait, so a thread starved for a slot does not bound how many
@@ -126,16 +123,19 @@
    in correct operation.  The gate is also the backpressure that
    keeps outstanding generations near the pool depth: without it,
    every concurrent RPC thread could hold a taken-but-unsubmitted
-   generation for up to VBLK_SLOT_WAIT_SEC.  */
+   generation for as long as all slots are busy.  A request held here
+   waits for as long as any request holds a slot; with none it is
+   refused after VBLK_LATE_SEC, as a generation must have been lost.  */
 #define VBLK_GEN_WINDOW 32
 
 /* Poll cadence for in-flight requests to drain at teardown
    (milliseconds); slot waiting sleeps on the pool condvar.  */
 #define VBLK_DRAIN_POLL_MS 100
 
-/* Teardown drain bound: in-flight waits end at their own VBLK_TIMEOUT
-   deadline, so this only needs to outlast one.  */
-#define VBLK_DRAIN_TIMEOUT_SEC (VBLK_TIMEOUT + 5)
+/* Teardown drain bound.  Once stopping is set, a wait for the device,
+   and one at the window, ends the next time its VBLK_LATE_SEC pass, so
+   this only needs to outlast one.  */
+#define VBLK_DRAIN_TIMEOUT_SEC (VBLK_LATE_SEC + 5)
 
 /* I/O counters, printed at teardown and by --verbose completions.
    Every field is updated with atomic fetch-adds from the concurrent
@@ -174,9 +174,8 @@ struct vblk_dev {
      discipline).  The pool locks its own state, so device RPCs run
      concurrently: each allocates a slot, posts its chain and waits
      armed on that slot alone.  When all slots are checked out (burst
-     load, or a timed-out chain keeping its slot device-owned), the
-     caller drains completions inline and retries, bounded by
-     VBLK_SLOT_WAIT_SEC.  */
+     load, or a device which is slow to answer), the caller drains
+     completions inline and waits for one.  */
   struct virtio_slot_pool reqs;
 
   /* Teardown gate, mirrored from the net driver's stopping/tx_inflight
@@ -205,7 +204,7 @@ struct vblk_dev {
     done_gen to reach it, so it covers exactly the requests submitted
     before it.  The generation is taken BEFORE the slot wait, so
     generations outstanding are not bounded by the pool slots: a
-    thread starved for a slot (up to VBLK_SLOT_WAIT_SEC) lets unlim-
+    thread starved for a slot lets unlim-
     ited later generations complete ahead of it.  VBLK_GEN_WINDOW
     bounds that lag instead -- entry blocks while next_gen is a full
     window ahead of done_gen -- so no completion can fall outside
@@ -283,6 +282,9 @@ error_t vblk_dev_attach (struct vblk_dev *, const char *override,
                          const char *const *exclude, int nexclude);
 error_t vblk_dev_start (struct vblk_dev *);
 void vblk_dev_quiesce (struct vblk_dev *);
+/* End every wait for the device, ahead of a quiesce which has to wait for
+   the requests first.  */
+void vblk_dev_stop_waiting (struct vblk_dev *);
 void vblk_dev_reread_config (struct vblk_dev *);
 error_t vblk_dev_read (struct vblk_dev *, uint64_t sector, void *data,
                        size_t len, size_t *nread);

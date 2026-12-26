@@ -11,11 +11,18 @@
 
    The engine is concurrent: device RPCs each own a pool slot and wait
    armed on it (bounded by VBLK_MAX_REQ).
-   Completion lookup is still by descriptor head through head2slot.  A
-   request whose wait times out keeps its slot marked: the chain is
-   still device-owned, so the buffers cannot be reused, and its used
-   entry is discarded by the next waiter instead of failing a live
-   request.  */
+   Completion lookup is still by descriptor head through head2slot.
+
+   A device which is slow is waited for, at the generation window, for a
+   free slot, for a request's answer and at a flush's drain alike: every
+   VBLK_LATE_SEC the waiter looks at the ring, notifies the queue again
+   in case a notification was lost, and goes on.  It says so the first
+   time, and once more when the request is answered.  A host which stalls
+   so costs time, not an I/O error; in turn, a disk which never answers
+   holds its requests, and whoever waits for them, for ever.  Only
+   stopping the device (for a translator, a forced go-away) ends such a
+   wait.  A request given up then keeps its slot marked: the chain is
+   still device-owned, so the buffers cannot be reused.  */
 
 #include <errno.h>
 #include <stdio.h>
@@ -25,6 +32,60 @@
 #include <unistd.h>
 
 #include "virtio-blk.h"
+
+/* What a request remembers about its wait.  */
+struct vblk_wait
+{
+  struct vblk_dev *d;
+  uint32_t type;
+  uint64_t sector;
+  struct timespec start;
+  int late;                     /* the warning has been printed */
+};
+
+static const char *
+vblk_req_name (uint32_t type)
+{
+  return type == VBLK_T_IN ? "read" : type == VBLK_T_OUT ? "write" : "flush";
+}
+
+static long
+vblk_req_seconds (const struct timespec *start)
+{
+  struct timespec now;
+
+  clock_gettime (CLOCK_REALTIME, &now);
+  return now.tv_sec - start->tv_sec;
+}
+
+/* One warning for a request which is late, whatever it waits for.  The
+   queue is notified each time: after a lost notification the requests
+   posted would else lie there until another one is posted.  */
+static void
+vblk_req_late (struct vblk_wait *w, const char *what)
+{
+  virtio_queue_notify (&w->d->reqq);
+  if (w->late)
+    return;
+  w->late = 1;
+  fprintf (stderr, "virtio-blk: %s sector %llu: %s after %lds, still "
+           "waiting; used_idx=%u last_used=%u\n", vblk_req_name (w->type),
+           (unsigned long long) w->sector, what,
+           vblk_req_seconds (&w->start), (unsigned) *w->d->reqq.used_idx,
+           (unsigned) w->d->reqq.last_used);
+}
+
+/* The pool's question when a request's wait has passed VBLK_LATE_SEC.  */
+static int
+vblk_req_still_waiting (void *arg)
+{
+  struct vblk_wait *w = arg;
+
+  if (__atomic_load_n (&w->d->stopping, __ATOMIC_SEQ_CST))
+    return 0;
+  vblk_req_late (w, "no answer");
+  return 1;
+}
 
 error_t
 vblk_req_init (struct vblk_dev *d)
@@ -73,21 +134,19 @@ vblk_req_release (struct vblk_dev *d)
 }
 
 /* Reserve a request slot, draining completions inline while every
-   slot is checked out (burst load, or chains that timed out and stay
-   device-owned until their used entries land).  The wait is bounded:
-   slots held by chains that never complete would otherwise spin the
-   RPC thread forever, so after VBLK_SLOT_WAIT_SEC the caller fails
-   loudly instead.  Teardown also ends the wait: quiesce sets stopping,
-   and a waiter that has not reserved yet must not start touching the
-   pool once the drain has begun.  */
+   slot is checked out (burst load, or a device which is slow to
+   answer).  The wait ends with a slot or with teardown: quiesce sets
+   stopping, and a waiter that has not reserved yet must not start
+   touching the pool once the drain has begun.  */
 static error_t
-vblk_req_alloc_slot (struct vblk_dev *d, uint16_t *slot_idx)
+vblk_req_alloc_slot (struct vblk_dev *d, uint16_t *slot_idx,
+                     struct vblk_wait *w)
 {
   struct timespec deadline;
   error_t err;
 
   clock_gettime (CLOCK_REALTIME, &deadline);
-  deadline.tv_sec += VBLK_SLOT_WAIT_SEC;
+  deadline.tv_sec += VBLK_LATE_SEC;
 
   for (;;)
     {
@@ -126,18 +185,31 @@ vblk_req_alloc_slot (struct vblk_dev *d, uint16_t *slot_idx)
                 && now.tv_nsec >= deadline.tv_nsec))
           {
             pthread_mutex_unlock (&d->reqs.lock);
-            fprintf (stderr, "virtio-blk: no free request slot after %d "
-                     "seconds (%u slots device-owned)\n",
-                     VBLK_SLOT_WAIT_SEC, d->reqs.nslots);
-            return ETIMEDOUT;
+            vblk_req_late (w, "all request slots busy");
+            clock_gettime (CLOCK_REALTIME, &deadline);
+            deadline.tv_sec += VBLK_LATE_SEC;
+            continue;
           }
       }
       /* Return value ignored by design: every wakeup loops back
-         to the stopping check and the deadline check above, both
-         of which bound this wait. */
+         to the stopping check and the deadline check above.  */
       virtio_cond_wait_deadline (&d->reqs.cv, &d->reqs.lock, &deadline);
       pthread_mutex_unlock (&d->reqs.lock);
     }
+}
+
+/* True while some request holds a slot: it is at the device, or the answer
+   is on the way to its waiter.  */
+static int
+vblk_req_at_device (struct vblk_dev *d)
+{
+  int i, busy = 0;
+
+  pthread_mutex_lock (&d->reqs.lock);
+  for (i = 0; i < d->reqs.nslots && !busy; i++)
+    busy = d->reqs.slot_used[i];
+  pthread_mutex_unlock (&d->reqs.lock);
+  return busy;
 }
 
 /* Build, post, and await one chain.  Device RPCs run concurrently: the
@@ -150,7 +222,7 @@ vblk_req_alloc_slot (struct vblk_dev *d, uint16_t *slot_idx)
 static error_t
 vblk_req_one_locked (struct vblk_dev *d, uint32_t type, uint64_t sector,
                      uint32_t data_len, int data_writable, void *data,
-                     struct virtio_used_elem *used)
+                     struct virtio_used_elem *used, struct vblk_wait *wait)
 {
   struct virtio_buf bufs[3];
   uint64_t base;
@@ -160,7 +232,7 @@ vblk_req_one_locked (struct vblk_dev *d, uint32_t type, uint64_t sector,
   error_t err;
   uint8_t status;
 
-  err = vblk_req_alloc_slot (d, &slot_idx);
+  err = vblk_req_alloc_slot (d, &slot_idx, wait);
   if (err)
     return err;
 
@@ -192,12 +264,11 @@ vblk_req_one_locked (struct vblk_dev *d, uint32_t type, uint64_t sector,
   /* Arm the waiter before submitting: another engine thread's reap can
      consume this chain's completion in the submit-to-wait window, and
      with no waiter registered the pool discards it, so this request
-     would burn its full timeout for a completion that already landed.
-     A timeout keeps the slot marked: the chain is still device-owned
-     and its buffers must not be handed to another request while the
-     device may still be writing them.  If it never lands, the pool
-     exhausts its slots and fails loudly instead of corrupting a live
-     request.  */
+     would wait for ever for a completion that already landed.  The
+     waiter stays armed until the answer, or until the device is being
+     stopped.  Then the slot stays marked: the chain is still
+     device-owned and its buffers must not be handed to another request
+     while the device may still be writing them.  */
   virtio_pool_arm_wait (&d->reqs, slot_idx);
   err = virtio_pool_submit (&d->reqs, &d->reqq, slot_idx, bufs, n, NULL);
   if (err)
@@ -209,8 +280,9 @@ vblk_req_one_locked (struct vblk_dev *d, uint32_t type, uint64_t sector,
       virtio_pool_free_slot (&d->reqs, slot_idx);
       return err;
     }
-  err = virtio_pool_wait_armed (&d->reqs, &d->reqq, slot_idx, VBLK_TIMEOUT,
-                                used);
+  err = virtio_pool_wait_armed_late (&d->reqs, &d->reqq, slot_idx,
+                                     VBLK_LATE_SEC, used,
+                                     vblk_req_still_waiting, wait);
   if (err)
     {
       if (err == EIO)
@@ -220,15 +292,19 @@ vblk_req_one_locked (struct vblk_dev *d, uint32_t type, uint64_t sector,
         {
           __atomic_fetch_add (&d->stats.errors, 1, __ATOMIC_RELAXED);
           if (err == ETIMEDOUT)
-            fprintf (stderr, "virtio-blk: %s sector %llu: chain timeout "
-                     "(%ds), slot kept device-owned; used_idx=%u last_used=%u\n",
-                     type == VBLK_T_IN ? "read" : type == VBLK_T_OUT
-                     ? "write" : "flush",
-                     (unsigned long long) sector, VBLK_TIMEOUT,
+            fprintf (stderr, "virtio-blk: %s sector %llu: given up after "
+                     "%lds, the device is being stopped; slot kept "
+                     "device-owned; used_idx=%u last_used=%u\n",
+                     vblk_req_name (type), (unsigned long long) sector,
+                     vblk_req_seconds (&wait->start),
                      (unsigned) *d->reqq.used_idx, (unsigned) d->reqq.last_used);
         }
       return err;
     }
+  if (wait->late)
+    fprintf (stderr, "virtio-blk: %s sector %llu: answered after %lds\n",
+             vblk_req_name (type), (unsigned long long) sector,
+             vblk_req_seconds (&wait->start));
 
   /* The slot is still ours.  It is freed only after the status and the
      data have been taken out of it: until then no other request may
@@ -348,32 +424,44 @@ vblk_req_gen_done (struct vblk_dev *d, uint64_t gen)
 static error_t
 vblk_req_wait_drain (struct vblk_dev *d, uint64_t target)
 {
-  struct timespec deadline;
-  int werr;
+  struct timespec deadline, start;
+  int werr, late = 0;
 
-  clock_gettime (CLOCK_REALTIME, &deadline);
-  deadline.tv_sec += VBLK_TIMEOUT;
+  clock_gettime (CLOCK_REALTIME, &start);
+  deadline = start;
+  deadline.tv_sec += VBLK_LATE_SEC;
 
   pthread_mutex_lock (&d->flush_lock);
   while (d->done_gen < target)
     {
       werr = virtio_cond_wait_deadline (&d->flush_cv, &d->flush_lock,
                                         &deadline);
-      if (werr != 0)
-        {
-          pthread_mutex_unlock (&d->flush_lock);
-          fprintf (stderr, "virtio-blk: flush: requests up to generation "
-                   "%llu did not drain within %ds\n",
-                   (unsigned long long) target, VBLK_TIMEOUT);
-          return ETIMEDOUT;
-        }
       if (__atomic_load_n (&d->stopping, __ATOMIC_SEQ_CST))
         {
           pthread_mutex_unlock (&d->flush_lock);
           return EIO;
         }
+      if (werr == ETIMEDOUT && d->done_gen < target)
+        {
+          if (!late)
+            fprintf (stderr, "virtio-blk: flush: requests up to generation "
+                     "%llu not done after %lds, still waiting\n",
+                     (unsigned long long) target, vblk_req_seconds (&start));
+          late = 1;
+          clock_gettime (CLOCK_REALTIME, &deadline);
+          deadline.tv_sec += VBLK_LATE_SEC;
+        }
+      else if (werr != 0 && werr != ETIMEDOUT)
+        {
+          pthread_mutex_unlock (&d->flush_lock);
+          return werr;
+        }
     }
   pthread_mutex_unlock (&d->flush_lock);
+  if (late)
+    fprintf (stderr, "virtio-blk: flush: requests up to generation %llu "
+             "done after %lds\n", (unsigned long long) target,
+             vblk_req_seconds (&start));
   return 0;
 }
 
@@ -384,6 +472,9 @@ vblk_req_one (struct vblk_dev *d, uint32_t type, uint64_t sector,
 {
   error_t err;
   uint64_t gen;
+  struct vblk_wait wait = { .d = d, .type = type, .sector = sector };
+
+  clock_gettime (CLOCK_REALTIME, &wait.start);
 
   /* Teardown gate: enter by CAS-incrementing inflight, but only
      while stopping is clear -- a separate check-then-increment would
@@ -413,14 +504,13 @@ vblk_req_one (struct vblk_dev *d, uint32_t type, uint64_t sector,
      while next_gen is a full window ahead of done_gen, sleep on
      flush_cv (broadcast by every frontier advance in
      vblk_req_gen_done) instead of taking a generation whose
-     completion could land outside the one-word bitset.  The wait is
-     bounded like the slot wait: teardown (stopping) fails it with
-     EIO, and the deadline fails it with ETIMEDOUT rather than
-     spinning forever behind a frontier that never advances (device
-     wedged: its lagging generations end at their own VBLK_TIMEOUT,
-     which then advances the frontier and releases this wait).  No
-     slot is held here, so a thread parked on teardown fails cleanly
-     without touching the pool.  The shutdown write gate shares this
+     completion could land outside the one-word bitset.  A request
+     which the device does not answer holds the frontier, so this is a
+     wait for the device too, for as long as some request holds a slot.
+     With none holding one the frontier cannot advance any more, and the
+     request is refused with ETIMEDOUT.  Teardown (stopping) ends the
+     wait with EIO.  No slot is held here, so a thread parked on teardown
+     fails cleanly without touching the pool.  The shutdown write gate shares this
      lock so a frozen write cannot slip past the flush snapshot; reads
      and flushes still take generations while only writes are refused.  */
   {
@@ -428,7 +518,7 @@ vblk_req_one (struct vblk_dev *d, uint32_t type, uint64_t sector,
     int werr = 0;
 
     clock_gettime (CLOCK_REALTIME, &deadline);
-    deadline.tv_sec += VBLK_SLOT_WAIT_SEC;
+    deadline.tv_sec += VBLK_LATE_SEC;
     pthread_mutex_lock (&d->flush_lock);
     while (d->next_gen - d->done_gen >= VBLK_GEN_WINDOW)
       {
@@ -447,13 +537,32 @@ vblk_req_one (struct vblk_dev *d, uint32_t type, uint64_t sector,
           }
         werr = virtio_cond_wait_deadline (&d->flush_cv, &d->flush_lock,
                                           &deadline);
-        if (werr != 0)
+        if (werr == ETIMEDOUT)
+          {
+            pthread_mutex_unlock (&d->flush_lock);
+            if (vblk_req_at_device (d))
+              {
+                vblk_req_late (&wait, "held behind unfinished requests");
+                clock_gettime (CLOCK_REALTIME, &deadline);
+                deadline.tv_sec += VBLK_LATE_SEC;
+                werr = 0;
+              }
+            pthread_mutex_lock (&d->flush_lock);
+          }
+        if (werr != 0 && d->next_gen - d->done_gen >= VBLK_GEN_WINDOW)
           break;
+        werr = 0;
       }
     if (werr != 0)
       {
+        uint64_t behind = d->next_gen - d->done_gen - 1;
+
         pthread_mutex_unlock (&d->flush_lock);
         __atomic_fetch_sub (&d->inflight, 1, __ATOMIC_SEQ_CST);
+        fprintf (stderr, "virtio-blk: %s sector %llu: refused, %llu "
+                 "requests since an unfinished one which holds no slot\n",
+                 vblk_req_name (type), (unsigned long long) sector,
+                 (unsigned long long) behind);
         return ETIMEDOUT;
       }
     if (type == VBLK_T_OUT
@@ -467,7 +576,7 @@ vblk_req_one (struct vblk_dev *d, uint32_t type, uint64_t sector,
     pthread_mutex_unlock (&d->flush_lock);
   }
   err = vblk_req_one_locked (d, type, sector, data_len, data_writable,
-                             data, used);
+                             data, used, &wait);
   vblk_req_gen_done (d, gen);
   __atomic_fetch_sub (&d->inflight, 1, __ATOMIC_SEQ_CST);
   return err;
