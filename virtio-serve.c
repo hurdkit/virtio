@@ -207,6 +207,11 @@ trivfs_goaway (struct trivfs_control *fsys, int flags)
 {
   int count;
 
+  /* Inhibiting the classes below waits for the running RPCs.  One of them
+     may be waiting for the device, which a forced go-away does not.  */
+  if ((flags & FSYS_GOAWAY_FORCE) && serve_ops->stop_waiting)
+    serve_ops->stop_waiting (serving_dev);
+
   /* Stop new requests, then count live clients (devnode goaway
      shape).  */
   ports_inhibit_class_rpcs (virtio_serve_trivfs_cntl_class);

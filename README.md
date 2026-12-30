@@ -344,6 +344,13 @@ layer, block access reports `record_size` 512 (or the negotiated
 blk_size), keeps `DEV_GET_SIZE`/`DEV_GET_RECORDS` consistent by
 construction, maps `recnum` records to virtio sectors, and answers
 unexpected flavors/modes with `D_INVALID_OPERATION` rather than crashing.
+A request which the device does not answer is waited for without a
+bound, as are a free request slot, a flush's barrier and the window which
+keeps that barrier's bookkeeping: after 30 s the
+driver says so once on the console, notifies the queue again every 30 s,
+and says how long the request took when it ends. A host which stalls so
+costs time, not I/O errors; a disk which never answers hangs its requests.
+`settrans -fg` on the translator ends such waits with an error.
 I/O is serialized per the MVP; the request table is keyed by descriptor
 head, so in-flight concurrency can be added without changing the
 completion path.

@@ -64,6 +64,10 @@ struct virtio_serve_ops
   void (*handle_close) (void *port);
   /* Device teardown before the process exits (trivfs_goaway).  */
   void (*quiesce) (void *dev);
+  /* Optional.  A forced go-away waits for the running RPCs before it gets
+     to quiesce; a driver whose RPCs may wait for the device for any length
+     of time ends those waits here.  */
+  void (*stop_waiting) (void *dev);
   /* Dead-name hook for client receive ports (net's filter walk).  NULL
      keeps libports' default behavior (interrupt notified RPCs), which
      is what the blk server has always used.  */

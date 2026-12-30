@@ -421,8 +421,18 @@ virtio_pool_wait_armed (struct virtio_slot_pool *p, struct virtio_queue *q,
                         uint16_t slot, int timeout_sec,
                         struct virtio_used_elem *used)
 {
+  return virtio_pool_wait_armed_late (p, q, slot, timeout_sec, used,
+                                      NULL, NULL);
+}
+
+error_t
+virtio_pool_wait_armed_late (struct virtio_slot_pool *p,
+                             struct virtio_queue *q, uint16_t slot,
+                             int timeout_sec, struct virtio_used_elem *used,
+                             virtio_pool_late_fn late, void *arg)
+{
   struct timespec deadline;
-  int werr;
+  int werr, waited;
   uint32_t observed_seq;
   uint16_t token;
 
@@ -479,9 +489,9 @@ virtio_pool_wait_armed (struct virtio_slot_pool *p, struct virtio_queue *q,
           pthread_mutex_unlock (&p->lock);
           continue;
         }
-      werr = virtio_cond_wait_deadline (&p->cv, &p->lock, &deadline);
+      waited = virtio_cond_wait_deadline (&p->cv, &p->lock, &deadline);
       pthread_mutex_unlock (&p->lock);
-      if (werr != 0)
+      if (waited != 0)
         {
           /* The sleep ended on the deadline (or a wait error); one
              last reap decides between a completion that raced the
@@ -489,6 +499,18 @@ virtio_pool_wait_armed (struct virtio_slot_pool *p, struct virtio_queue *q,
           pthread_mutex_lock (&p->lock);
           virtio_pool_reap_locked_impl (p, q);
           werr = virtio_pool_wait_collect (p, slot, used, observed_seq);
+          if (werr == EAGAIN && waited == ETIMEDOUT && late)
+            {
+              pthread_mutex_unlock (&p->lock);
+              if (late (arg))
+                {
+                  clock_gettime (CLOCK_REALTIME, &deadline);
+                  deadline.tv_sec += timeout_sec;
+                  continue;
+                }
+              pthread_mutex_lock (&p->lock);
+              werr = virtio_pool_wait_collect (p, slot, used, observed_seq);
+            }
           if (werr == EAGAIN)
             {
               /* A timeout is terminal too: give up the armed waiter,
